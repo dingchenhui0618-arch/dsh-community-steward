@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled } from '../steward.mjs';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
@@ -210,11 +210,33 @@ test('daily external action ledger caps duplicates and accepts non-external reco
   assert.equal(a.external, true);
   assert.deepEqual(a.usage, { date, used: 1, limit: 2, remaining: 1 });
   await assert.rejects(markHandled('gh:mention:alice/repo#1', 'duplicate thread', { state, date }), /同一线程/);
-  const nonExternal = await markHandled('gh:own:alice/repo#2', 'observed only', { state, date, external: false });
+  const nonExternal = await markHandled('gm:record1', 'observed only', { state, date, external: false });
   assert.equal(nonExternal.external, false);
   assert.equal(actionUsage(state, { date, limit: 2 }).used, 1);
   await markHandled('gh:own:alice/repo#3', 'opened fix PR', { state, date });
+  await assert.rejects(markHandled('gh:own:alice/repo#4', 'observed gh only', { state, date, external: false }), /不能标记为 --non-external/);
+  await assert.rejects(markHandled('gh:notif:123', 'notification handled', { state, date }), /gh:own:<owner>\/<repo>#<n>/);
   await assert.rejects(markHandled('gh:own:alice/repo#4', 'third action', { state, date }), /已达上限/);
   assert.equal(threadIdOf('gh:own:alice/repo#1'), threadIdOf('gh:mention:alice/repo#1'));
   assert.equal(actionUsage(state, { date, limit: 2 }).remaining, 0);
+});
+
+test('daily action limit respects explicit 0 as disabled and unmark releases the ledger', async () => {
+  assert.equal(resolveDailyActionLimit(0), 0);
+  assert.equal(resolveDailyActionLimit('0'), 0);
+  assert.equal(resolveDailyActionLimit(undefined), 2);
+  assert.equal(resolveDailyActionLimit(-1), 2);
+  const state = freshState();
+  const date = '2026-12-23';
+  const usage = actionUsage(state, { date, limit: 0 });
+  assert.equal(usage.limit, 0);
+  assert.equal(usage.used, 0);
+  assert.equal(usage.remaining, 0);
+  await assert.rejects(markHandled('gh:own:alice/repo#1', 'disabled', { state, date, limit: 0 }), /已达上限（0\/0）/);
+  await markHandled('gh:own:alice/repo#1', 'commented', { state, date });
+  assert.equal(actionUsage(state, { date, limit: 2 }).used, 1);
+  const released = unmarkHandled('gh:own:alice/repo#1', { state });
+  assert.equal(released.action, 'unmarked');
+  assert.equal(released.released, 1);
+  assert.equal(actionUsage(state, { date, limit: 2 }).used, 0);
 });

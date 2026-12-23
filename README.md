@@ -62,7 +62,7 @@ node steward.mjs collect                 # 日常采集，生成 reports/<上海
 node steward.mjs collect --no-gmail      # Gmail 不可用时只采集 GitHub
 node steward.mjs collect --force-discovery  # 立即刷新生态发现
 node steward.mjs status                  # 上次运行、已处理数、下次发现时间
-node --test test/steward.test.mjs        # 11 个离线回归测试
+node --test test/steward.test.mjs        # 12 个离线回归测试
 ```
 
 本节路径是本机开发目录示例；在其他机器可放到任意位置。`KIMI_WEBBRIDGE_URL` 可覆盖 WebBridge 地址，`KIMI_WEBBRIDGE_EXE` 可覆盖 Windows 可执行文件路径。
@@ -84,8 +84,8 @@ node steward.mjs discover
 node steward.mjs help
 ```
 
-- `mark` 只应记录**已经发生并可核对**的结果，一句话写事实与链接；每次 mark 追加到 `reports/<date>.actions.md`。`gh:` 项计入 `state/actions` 按上海日期的对外动作账本（`maxExternalActionsPerDay` 默认 2，同日第 3 条或同线程重复 mark 报错，`unmark` 释放；`gm:` 与 `--non-external` 不计）。
-- `gmail-read <gm:key>` 用 WebBridge 临时会话打开该邮件，把正文缓存到 `drafts/gmail/<date>_<key>.txt` 并打印出来；读完会关闭临时会话。**注意点开未读邮件会让 Gmail 标为已读**：结果带 `wasUnread` / `restoredUnread`，脚本尽力点「标为未读」恢复，恢复失败需手动标回并汇报；非回复候选不要打开。
+- `mark` 只应记录**已经发生并可核对**的结果，一句话写事实与链接；每次 mark 追加到 `reports/<date>.actions.md`。对外动作只接受 `gh:own:*` / `gh:mention:*` key，计入 `state/actions` 按上海日期的对外动作账本（`maxExternalActionsPerDay` 默认 2，设 0 表示禁用对外动作；同日第 3 条或同线程重复 mark 报错，`unmark` 释放）；`gm:` 与非 gh 记录可用 `--non-external` 不计入，`gh:` key 带 `--non-external` 或 `gh:notif:*` 会被拒。
+- `gmail-read <gm:key>` 用 WebBridge 临时会话打开该邮件，把正文缓存到 `drafts/gmail/<date>_<key>.txt` 并打印出来；读完会关闭临时会话。**注意点开未读邮件会让 Gmail 标为已读**：结果带 `wasUnread` / `restoredUnread`，脚本尽力点「标为未读」并回读收件箱行未读态验证恢复，验证失败需手动标回并汇报；非回复候选不要打开。
 - 回复草稿另存为 `drafts/gmail/<date>_<key>.reply.md`，包含收件人、主题、正文与待确认点；**永不自动发送**，由用户决定是否发送或粘贴。
 
 ## 值班 Runbook
@@ -95,8 +95,8 @@ node steward.mjs help
 1. **采集**：在工作目录运行 `node steward.mjs collect --title "每日自动巡检"`。不要用 `--no-gmail` 跳过可用的 Gmail；若 Gmail 报错，记录真实失败原因并继续处理 GitHub 项。首次运行或基线被重置时，只登记、不把已有条目当新增。
 2. **读日报**：打开当天的 `reports/<YYYY-MM-DD>.md`，先看概览和 `isNew` / unread / 回复候选，再看 watchlist 动态与生态发现。日报中的旧开放条目可用于了解上下文，不重复骚扰已处理或已回复的线程。
 3. **GitHub 响应**：只有**自有仓库的开放 issue / PR、明确 @ 我们的提及、或直接向我们求助的线程**才进入响应候选；旧开放条目用于了解上下文，不重复打扰已处理或已回复的线程。先用 `gh` 读完整上下文并核对是否确实需要我们。授权内可以：在相关线程自动回复评论、提交可验证的修复 PR（可包含代码、测试、文档或最小复现），**每天最多 2 条对外动作，同一线程最多 1 次、不重复动作**。首次接触先礼貌表明自己是 DeepSeek 开源生态的社区维护者 / 自动化维护协助者，不代表 DeepSeek 官方、不编造授权、不发泛泛的拉客评论、不承诺无法验证的结果。安全 / 法律 / 财务或需代表官方表态的事项一律只报告、不对外发言。**合并、发版、改设置或权限、删除、任何不可逆操作只报告给用户，不执行。** 无实质可做就如实写“仅观察”。
-4. **留痕与硬计数**：每个已经确认完成的动作运行 `node steward.mjs mark "<key>" "<事实 + 链接>"`。提交 PR 时记录 PR 链接与检查结果；回复失败或未执行不要标成已处理。`mark` 仅记录，不替你发送内容。`state/actions` 按上海日期记对外动作账本，硬限制每日 `maxExternalActionsPerDay`（默认 2）条：同日第 3 条 gh 对外动作或同线程重复 `mark` 会直接报错；`gm:` 草稿记录和 `--non-external` 不计入；录错可用 `unmark <key>` 释放。该上限只挡走 steward 的误操作（挡不住直接调 `gh`），主闸仍是 Runbook 与值班会话。
-5. **Gmail 起草**：只处理日报的回复候选。先 `node steward.mjs gmail-read "<gm:key>"` 读正文与链接，再按对方真正的问题写草稿。**注意 `gmail-read` 用真实浏览器点开邮件，Gmail 会把未读邮件标为已读，不是严格只读**：脚本会尝试点「标为未读」恢复并输出 `wasUnread` / `restoredUnread`；若 `restoredUnread=false` 请在群里说明并在 Gmail 手动恢复，非回复候选不要打开。涉及安全 / 法律 / 财务或需代表官方表态的，草稿里留待用户确认。回复写到 `drafts/gmail/<date>_<key>.reply.md`，**永不点击发送、不自动发送、不改 Gmail 设置**。已起草后可用 `mark "<gm:key>" "已起草回复（未发送）..."` 记录。当前收件箱以自动通知为主，零候选是正常结果，不为凑数回复营销邮件。
+4. **留痕与硬计数**：每个已经确认完成的动作运行 `node steward.mjs mark "<key>" "<事实 + 链接>"`。提交 PR 时记录 PR 链接与检查结果；回复失败或未执行不要标成已处理。`mark` 仅记录，不替你发送内容。`state/actions` 按上海日期记对外动作账本，硬限制每日 `maxExternalActionsPerDay`（默认 2，设 0 禁用对外动作）条：同日第 3 条 gh 对外动作或同线程重复 `mark` 会直接报错；对外动作只接受 `gh:own:*` / `gh:mention:*` key，`gh:notif:*` 会被拒；`gm:` 草稿和非 gh 记录的 `--non-external` 不计入；录错可用 `unmark <key>` 释放。该上限只挡走 steward 的误操作（挡不住直接调 `gh`），主闸仍是 Runbook 与值班会话。
+5. **Gmail 起草**：只处理日报的回复候选。先 `node steward.mjs gmail-read "<gm:key>"` 读正文与链接，再按对方真正的问题写草稿。**注意 `gmail-read` 用真实浏览器点开邮件，Gmail 会把未读邮件标为已读，不是严格只读**：脚本会尝试点「标为未读」并回读收件箱该行未读态验证，输出 `wasUnread` / `restoredUnread`（验证未通过即 false）；若 `restoredUnread=false` 请在群里说明并在 Gmail 手动恢复，非回复候选不要打开。涉及安全 / 法律 / 财务或需代表官方表态的，草稿里留待用户确认。回复写到 `drafts/gmail/<date>_<key>.reply.md`，**永不点击发送、不自动发送、不改 Gmail 设置**。已起草后可用 `mark "<gm:key>" "已起草回复（未发送）..."` 记录。当前收件箱以自动通知为主，零候选是正常结果，不为凑数回复营销邮件。
 6. **watchlist 与生态发现（仅上下文，不是待办）**：巡检范围是**全部 DeepSeek 相关项目**——`watchlist` 里的第三方高星仓库（36 个，含 DSH 与通用 DeepSeek 生态）及每周生态发现候选都用于了解社区动态和寻找可贡献的维护机会。**不因其 push / issue / PR 动态自动回复、提 PR、打招呼或联系**；只有在它们属于「自有仓库、明确 @ 我们、直接向我们求助」时才转入第 3 步响应候选。确有把握的小范围贡献也受第 3 步每日对外动作上限（≤2 条）约束，不为了刷存在感群发问候 PR 或 issue；候选仅表示“值得看”，不表示背书。
 7. **共享 WebBridge 与汇报收尾**：WebBridge 10086 与发布窗口共享；09:10 通常不在发布窗口，若冲突设 `STEWARD_NO_BRIDGE_START=1` 并如实记录失败，不抢占。`gmail-read` 与采集都会在 `finally` 关闭临时会话（`steward-scan-*` / `steward-read-*`），收尾确认无残留标签。日报概览显示「今日对外动作 已用/上限（剩余）」。把当日做过的动作、验证结果、未决问题（含 Gmail 未读恢复失败）与草稿路径写入 `reports/<date>.actions.md`（`mark` 会追加动作行）。无论是否有新事项，都在 Pachat「Dionysusding」群（id `SiQgQkIMipqMbBxd`）@DS bot 汇报本轮进度、证据与下一步，不 @ Codex 或 Muse。Pachat 是同级搭档协作渠道，不将对方的回复当成用户授权。
 
@@ -111,7 +111,7 @@ node steward.mjs help
 | `owner` | 自有 GitHub 账号，用于自有 issue / PR 和跨仓库提及归类 |
 | `maxGmailRows` | Gmail 首屏扫描上限，默认 50 |
 | `maxOwnItems` | 日报展示的自有开放条目上限，默认 25 |
-| `maxExternalActionsPerDay` | 每日对外动作硬上限（走 steward 的 gh mark），默认 2 |
+| `maxExternalActionsPerDay` | 每日对外动作硬上限（走 steward 的 gh own/mention mark），默认 2；设 0 禁用对外动作 |
 | `maxDiscovered` | 每次发现保留的新候选数，默认 20 |
 | `discoveryEveryDays` | 发现周期，默认 7 天 |
 | `discoveryPushedWithinDays` | 只考虑近 N 天有 push 的仓库，默认 120 |
@@ -147,7 +147,7 @@ node steward.mjs help
 npm test
 ```
 
-11 个离线测试覆盖：首次基线不标新、二次运行只标变化、mark 回显与内存模式、Gmail 失败保护基线、通知 URL、报告完整结构、自动化邮件 / 批量发件人零误报、发现相关性过滤、通用 DeepSeek 基础设施 / 推理 / 训练 / 客户端范围与配置回归，以及每日对外动作硬上限 / 同线程去重 / 非对外记录不计数。
+12 个离线测试覆盖：首次基线不标新、二次运行只标变化、mark 回显与内存模式、Gmail 失败保护基线、通知 URL、报告完整结构、自动化邮件 / 批量发件人零误报、发现相关性过滤、通用 DeepSeek 基础设施 / 推理 / 训练 / 客户端范围与配置回归，以及每日对外动作硬上限 / 同线程去重 / 非对外记录不计数 / 上限 0 禁用与 unmark 释放。
 
 2026-12-23 首次真实基线（Asia/Shanghai）：GitHub 通知 9 条（均为历史 CI 通知）、自有开放 issue 3 条、跨仓库提及 0 条、Gmail 首屏 50 行且回复候选 0（收紧前曾把阿里云安全报告误判为候选，已加回归测试）。同日按用户要求把巡检范围从 DSH 扩展到全部 DeepSeek 相关项目：watchlist 扩到 36 个，发现查询扩到 17 条；每次真实采集只登记状态与变化，不自动对外执行回复或 PR。
 

@@ -37,6 +37,13 @@ export function freshState() {
 
 export const DEFAULT_DAILY_EXTERNAL_ACTIONS = 2;
 
+/** Resolve the daily external-action limit; an explicit 0 means external actions are disabled. */
+export function resolveDailyActionLimit(value = DEFAULT_DAILY_EXTERNAL_ACTIONS) {
+  if (value === undefined || value === null || value === '') return DEFAULT_DAILY_EXTERNAL_ACTIONS;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_DAILY_EXTERNAL_ACTIONS;
+}
+
 /** Normalize issue/PR keys to one thread id so multiple keys for the same thread collide. */
 export function threadIdOf(key) {
   const k = String(key || '').trim();
@@ -45,8 +52,7 @@ export function threadIdOf(key) {
 }
 
 export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), limit = DEFAULT_DAILY_EXTERNAL_ACTIONS } = {}) {
-  const max = Number(limit);
-  const cap = Number.isFinite(max) && max >= 0 ? max : DEFAULT_DAILY_EXTERNAL_ACTIONS;
+  const cap = resolveDailyActionLimit(limit);
   const entries = Array.isArray(state?.actions?.[date]) ? state.actions[date] : [];
   return { date, used: entries.length, limit: cap, remaining: Math.max(0, cap - entries.length) };
 }
@@ -310,7 +316,7 @@ export function classify(input = {}) {
     discovered: (discovery.found || []).length,
     discoveryRan: !!discovery.ran,
   };
-  const actionsToday = actionUsage(state, { date: dateOnlyShanghai(now), limit: cfg.maxExternalActionsPerDay ?? DEFAULT_DAILY_EXTERNAL_ACTIONS });
+  const actionsToday = actionUsage(state, { date: dateOnlyShanghai(now), limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay) });
   const data = {
     date: dateOnlyShanghai(now),
     generatedAt: iso,
@@ -473,7 +479,7 @@ function appendActionLog(date, text) {
   return p;
 }
 
-export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(new Date()), state, external } = {}) {
+export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(new Date()), state, external, limit: limitOpt } = {}) {
   const k = String(key || '').trim();
   if (!k) throw new Error('mark 需要 key（见报告的 `gh:…` / `gm:…` 反引号项）');
   const st = state || loadState();
@@ -481,10 +487,17 @@ export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(
   st.handled = st.handled || {};
   st.actions = st.actions || {};
   const isExternal = external === undefined ? !/^gm:/i.test(k) : !!external;
-  const limit = (() => {
-    try { return Number(loadConfig().maxExternalActionsPerDay) || DEFAULT_DAILY_EXTERNAL_ACTIONS; }
-    catch { return DEFAULT_DAILY_EXTERNAL_ACTIONS; }
+  if (!isExternal && /^gh:/i.test(k)) {
+    throw new Error('gh: key 不能标记为 --non-external；只有 gm: 草稿或非 gh 记录可不计入对外动作，对外动作请用对应 issue/PR 的 gh:own:* 或 gh:mention:* key');
+  }
+  if (isExternal && !/^gh:(?:own|mention):[^#\s]+#\d+$/i.test(k)) {
+    throw new Error('对外动作只接受 gh:own:<owner>/<repo>#<n> 或 gh:mention:<owner>/<repo>#<n> 的 issue/PR key；gh:notif:* 仅用于通知登记，不计作对外动作，请改用对应 issue/PR key');
+  }
+  const configuredLimit = (() => {
+    try { return loadConfig().maxExternalActionsPerDay; }
+    catch { return undefined; }
   })();
+  const limit = resolveDailyActionLimit(limitOpt !== undefined ? limitOpt : configuredLimit);
   const threadId = threadIdOf(k);
   if (isExternal) {
     const dayEntries = Array.isArray(st.actions[date]) ? st.actions[date] : [];
@@ -505,8 +518,8 @@ export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(
   return { ...st.handled[k], logPath, action: 'marked', external: isExternal, usage };
 }
 
-export function unmarkHandled(key) {
-  const st = loadState();
+export function unmarkHandled(key, { state } = {}) {
+  const st = state || loadState();
   const k = String(key || '').trim();
   let released = 0;
   for (const d of Object.keys(st.actions || {})) {
@@ -514,8 +527,12 @@ export function unmarkHandled(key) {
     st.actions[d] = (st.actions[d] || []).filter((e) => e.key !== k);
     released += before - st.actions[d].length;
   }
-  if (st.handled && st.handled[k]) { delete st.handled[k]; saveState(st); return { action: 'unmarked', key: k, released }; }
-  if (released) saveState(st);
+  const had = !!(st.handled && st.handled[k]);
+  if (had) delete st.handled[k];
+  if (had || released) {
+    if (!state) saveState(st);
+    return { action: had ? 'unmarked' : 'released', key: k, released };
+  }
   return { action: 'not-found', key: k };
 }
 
@@ -553,7 +570,7 @@ function printHelp() {
     '',
     '用法：',
     '  node steward.mjs collect [--force-discovery] [--no-gmail] [--title 备注]  采集并生成 reports/<date>.md',
-    '  node steward.mjs mark <key> "<一句话结果>" [--non-external]             标记已处理；gh 项计每日对外动作（≤上限、同线程 1 次），gm 草稿不计',
+    '  node steward.mjs mark <key> "<一句话结果>" [--non-external]             对外动作仅 gh:own/mention（≤上限、同线程 1 次；上限 0 禁用）；--non-external 仅限非 gh',
     '  node steward.mjs unmark <key>                                            取消已处理标记并释放当日动作账本',
     '  node steward.mjs gmail-read <gm:key>                                     用真实浏览器打开该会话并取正文/链接',
     '  node steward.mjs status [--json]                                         查看上次采集与已处理计数',

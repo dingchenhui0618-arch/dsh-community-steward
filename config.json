@@ -7,6 +7,8 @@
   "discoveryEveryDays": 7,
   "discoveryPushedWithinDays": 120,
   "discoveryLimitPerQuery": 50,
+  "discoveryPerQueryKeep": 5,
+  "discoveryDshQuota": 10,
   "discoveryQueries": [
     {
       "query": "deepseek harness",

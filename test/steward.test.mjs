@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary } from '../steward.mjs';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
@@ -154,6 +154,9 @@ test('rendered report contains all sections, keys and handled annotations', () =
   assert.ok(md.includes('new/dsh-kit'));
   assert.ok(md.includes('首次基线运行'));
   assert.ok(md.includes('other/dsh-awesome'));
+  assert.ok(md.includes('watchlist 实际变化'));
+  assert.ok(md.includes('watchlist 新加入监测'));
+  assert.ok(md.includes('【通用 DeepSeek】'));
   assert.ok(md.includes('watchlist 仅为上下文，不是待办'));
   assert.ok(md.includes('每日对外动作上限 **2 条**'));
   assert.ok(md.includes('STEWARD_NO_BRIDGE_START=1'));
@@ -243,4 +246,32 @@ test('daily action limit respects explicit 0 as disabled and unmark releases the
   assert.equal(released.released, 1);
   assert.equal(actionUsage(state, { date, limit: 2 }).used, 0);
   assert.equal(statusSummary(freshState()).actionsToday.limit, resolveDailyActionLimit(loadConfig().maxExternalActionsPerDay));
+});
+
+test('discovery search uses explicit stars sort and buckets DSH queries separately', () => {
+  const args = buildSearchRepoArgs({ query: 'deepseek harness', minStars: 10, pushedSince: '2026-08-01', limit: 50 });
+  assert.deepEqual(args.slice(0, 3), ['search', 'repos', 'deepseek harness']);
+  const sortIdx = args.indexOf('--sort');
+  assert.ok(sortIdx >= 0 && args[sortIdx + 1] === 'stars');
+  const orderIdx = args.indexOf('--order');
+  assert.ok(orderIdx >= 0 && args[orderIdx + 1] === 'desc');
+  assert.equal(queryBucket('deepseek harness in:name,description,readme'), 'dsh');
+  assert.equal(queryBucket('--topic=dsh-plugin'), 'dsh');
+  assert.equal(queryBucket('dsh plugin in:name,description'), 'dsh');
+  assert.equal(queryBucket('deepseek rag in:name,description'), 'general');
+});
+
+test('discovery quota guarantees DSH seats even when general DeepSeek repos have more stars', () => {
+  const general = Array.from({ length: 15 }, (_, i) => ({ fullName: `g/rep${i}`, stargazersCount: 1000 - i, bucket: 'general', pushedAt: '2026-12-01T00:00:00Z' }));
+  const dsh = Array.from({ length: 12 }, (_, i) => ({ fullName: `d/sh${i}`, stargazersCount: 50 - i, bucket: 'dsh', pushedAt: '2026-12-01T00:00:00Z' }));
+  const picked = selectDiscoveryCandidates({ candidates: [...general, ...dsh], maxDiscovered: 20, dshQuota: 10 });
+  assert.equal(picked.length, 20);
+  assert.equal(picked.filter((p) => p.bucket === 'dsh').length, 10);
+  assert.equal(picked.filter((p) => p.bucket === 'general').length, 10);
+  assert.ok(picked.some((p) => p.fullName === 'd/sh0'));
+  // When general is short, DSH fills the remaining seats.
+  const shortGeneral = general.slice(0, 2);
+  const filled = selectDiscoveryCandidates({ candidates: [...shortGeneral, ...dsh], maxDiscovered: 20, dshQuota: 10 });
+  assert.equal(filled.filter((p) => p.bucket === 'dsh').length, 12);
+  assert.equal(filled.filter((p) => p.bucket === 'general').length, 2);
 });

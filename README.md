@@ -38,13 +38,19 @@
 | 跨仓库提及 | 涉及账号的 issue / PR，自动排除自有仓库和自有条目 | 只登记基线 |
 | Gmail | 收件箱首屏 50 行；发件人 / 模板规则过滤批量与自动邮件，剩余命中主题或回复线索的作为回复候选 | 只登记基线；失败不覆盖旧基线 |
 | watchlist | 36 个高星项目的 push、open issue 数、stars（±25 阈值）、归档状态和最近 issue / PR；覆盖 DSH、官方 DeepSeek 基础设施、模型、推理/训练、编码 Agent、客户端与扩展 | 只登记基线；每日检查 |
-| 生态发现 | 每周一次；17 条 GitHub 仓库搜索，只看近 120 天有 push 的相关项目，排除自有 / 已看 / 归档 / fork，按 stars 取前 20 | 候选仅供参考，不自动联系 |
+| 生态发现 | 每周一次；17 条 GitHub 仓库搜索（显式 `--sort stars --order desc`），每条查询先保留至多 5 个新候选；只看近 120 天有 push 的相关项目，排除自有 / 已看 / 归档 / fork；分桶配额后最多保留 20 个（DSH 专属至少 10 席） | 候选仅供参考，不自动联系 |
 
 发现查询分两层：
 - **DSH 专属**：`deepseek harness` ≥20；`deepseek harness in:name,description,readme` ≥10；`dsh plugin in:name,description` ≥3；`--topic=dsh-plugin` ≥20。
 - **DeepSeek 通用生态**：`deepseek in:name,description` ≥50；`--topic=deepseek` ≥30；`api` / `r1` / `v3` / `v4` ≥30；`agent` / `rag` / `inference` / `training` / `ocr` ≥20；`mcp` ≥10；`plugin` ≥3（后几项查询均限定 `in:name,description`）。
 
 所有结果还要通过**客户端相关性规则**：仓库名或描述必须出现 `deepseek`（含变体、中文名「深度求索」）或独立词 `dsh`。因此 topic 下的蹭词仓库不会混进列表。每条候选附带 stars、最近 push、open issue 数，方便判断是否值得维护。发现用只读搜索，不会自动星标、关注或联系任何项目。
+
+发现排序与配额：
+- 每条查询显式按 stars 降序排序（避免 GitHub 默认 best-match 先漏掉高星仓库）。
+- 查询按 `queryBucket()` 分为 `dsh`（含独立词 `dsh` / `deepseek harness` / `--topic=dsh-*`）与 `general` 两个桶；合并后先取 `discoveryDshQuota`（默认 10）席给 DSH 桶，剩余席位给通用 DeepSeek 桶，通用不足时由 DSH 回填，反之亦然。
+- 每条查询在过滤后最多保留 `discoveryPerQueryKeep`（默认 5）个新候选；`seen` 仍只记录最终保留的候选，因此分桶避免低频小项目长期被通用高星项目挤出。
+- 日报 §6 每条候选标注【DSH 专属】或【通用 DeepSeek】来源桶及来源查询；概览里 watchlist 拆成「实际变化 / 新加入监测」两项，避免把新加入条目的首次登记误读成真实变化。
 
 ## 快速开始
 
@@ -116,6 +122,8 @@ node steward.mjs help
 | `discoveryEveryDays` | 发现周期，默认 7 天 |
 | `discoveryPushedWithinDays` | 只考虑近 N 天有 push 的仓库，默认 120 |
 | `discoveryLimitPerQuery` | 每条查询取回数量，默认 50 |
+| `discoveryPerQueryKeep` | 每条查询过滤后保留的新候选上限，默认 5 |
+| `discoveryDshQuota` | 20 个发现席位中保留给 DSH 专属桶的数量，默认 10（不足时互相回填） |
 | `discoveryQueries` | 仓库检索语句与 stars 下限；17 条，覆盖 DSH 与通用 DeepSeek 生态 |
 | `bulkSenderPatterns` | 追加的发件人屏蔽正则 |
 | `replyHintPattern` | Gmail 回复候选关键词正则 |
@@ -147,11 +155,11 @@ node steward.mjs help
 npm test
 ```
 
-12 个离线测试覆盖：首次基线不标新、二次运行只标变化、mark 回显与内存模式、Gmail 失败保护基线、通知 URL、报告完整结构、自动化邮件 / 批量发件人零误报、发现相关性过滤、通用 DeepSeek 基础设施 / 推理 / 训练 / 客户端范围与配置回归，以及每日对外动作硬上限 / 同线程去重 / 非对外记录不计数 / 上限 0 禁用与 unmark 释放。
+14 个离线测试覆盖：首次基线不标新、二次运行只标变化、mark 回显与内存模式、Gmail 失败保护基线、通知 URL、报告完整结构、自动化邮件 / 批量发件人零误报、发现相关性过滤、通用 DeepSeek 基础设施 / 推理 / 训练 / 客户端范围与配置回归、每日对外动作硬上限 / 同线程去重 / 非对外记录不计数 / 上限 0 禁用与 unmark 释放，以及发现查询显式排序、DSH 分桶配额与回填。
 
 2026-12-23 首次真实基线（Asia/Shanghai）：GitHub 通知 9 条（均为历史 CI 通知）、自有开放 issue 3 条、跨仓库提及 0 条、Gmail 首屏 50 行且回复候选 0（收紧前曾把阿里云安全报告误判为候选，已加回归测试）。同日按用户要求把巡检范围从 DSH 扩展到全部 DeepSeek 相关项目：watchlist 扩到 36 个，发现查询扩到 17 条；每次真实采集只登记状态与变化，不自动对外执行回复或 PR。
 
-2026-12-23 范围扩展后的真实采集（Asia/Shanghai，`--force-discovery`）：watchlist 为 36 个（其中 18 个为本次新增）；巡检报告记录 24 个仓库有动态，包含新增条目的首次登记与既有仓库真实的 push / issue 变化。GitHub 通知 9 条、自有开放 issue 3 条、跨仓库提及 0 条，均无新增；发现阶段从 470 个未见过的仓库中按 stars 保留前 20 个；Gmail 读取 50 行、回复候选 0；当日对外动作账本 0/2。此轮只读取并生成本地报告，未发表评论、未提 PR、未发送邮件。
+2026-12-23 范围扩展后的真实采集（Asia/Shanghai，`--force-discovery`）：watchlist 为 36 个（其中 18 个为本次新增）；日报拆分为「watchlist 实际变化 6」与「watchlist 新加入监测 18」（旧口径合计 24 有动态），避免把新增条目首次登记误读为真实变化。GitHub 通知 9 条、自有开放 issue 3 条、跨仓库提及 0 条，均无新增；发现阶段从 470 个未见过的仓库中按 stars 保留前 20 个；Gmail 读取 50 行、回复候选 0；当日对外动作账本 0/2。此轮只读取并生成本地报告，未发表评论、未提 PR、未发送邮件。
 
 ## 许可
 

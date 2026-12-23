@@ -277,6 +277,7 @@ export function classify(input = {}) {
     };
     const prev = prevWatch[repo];
     const reasons = [];
+    const newToWatch = !firstWatch && !prev;
     if (!firstWatch) {
       if (!prev) reasons.push('新加入 watchlist');
       else {
@@ -294,7 +295,7 @@ export function classify(input = {}) {
     watchOut.push({
       repo, why: w.why || '',
       stars: cur.stars, openIssues: cur.openIssues, pushedAt: cur.pushedAt, archived: cur.archived,
-      changed, reason: reasons.join('；'),
+      changed, newToWatch, reason: reasons.join('；'),
       recentIssues: (firstWatch || changed) ? recentIssues : [],
     });
   }
@@ -313,6 +314,8 @@ export function classify(input = {}) {
     gmailCandidates: gRows.filter((r) => r.candidate).length,
     watchTotal: (watchlist || []).length,
     watchChanged: watchOut.filter((w) => w.changed).length,
+    watchNewAdded: watchOut.filter((w) => w.newToWatch).length,
+    watchActuallyChanged: watchOut.filter((w) => w.changed && !w.newToWatch).length,
     discovered: (discovery.found || []).length,
     discoveryRan: !!discovery.ran,
   };
@@ -335,7 +338,8 @@ export function classify(input = {}) {
 
 // ---------------- collection (network) ----------------
 
-export function searchRepoQuery({ query, minStars = 0, pushedSince = null, limit = 25 }) {
+/** Explicit stars sort avoids GitHub's default best-match ordering hiding high-star repos. */
+export function buildSearchRepoArgs({ query, minStars = 0, pushedSince = null, limit = 25 }) {
   const args = ['search', 'repos'];
   const q = String(query || '').trim();
   if (!q) throw new Error('empty discovery query');
@@ -344,8 +348,49 @@ export function searchRepoQuery({ query, minStars = 0, pushedSince = null, limit
   if (minStars > 0) quals.push(`stars:>=${minStars}`);
   if (pushedSince) quals.push(`pushed:>=${pushedSince}`);
   if (quals.length) args.push(quals.join(' '));
-  args.push('--limit', String(limit), '--json', 'fullName,stargazersCount,updatedAt,pushedAt,openIssuesCount,url,isArchived,isFork,description');
+  args.push('--sort', 'stars', '--order', 'desc', '--limit', String(limit), '--json', 'fullName,stargazersCount,updatedAt,pushedAt,openIssuesCount,url,isArchived,isFork,description');
+  return args;
+}
+
+export function searchRepoQuery({ query, minStars = 0, pushedSince = null, limit = 25 }) {
+  const args = buildSearchRepoArgs({ query, minStars, pushedSince, limit });
   return github.ghJson(args);
+}
+
+/** DSH-specific queries feed the dedicated bucket so general DeepSeek queries cannot crowd them out. */
+export function queryBucket(query) {
+  const q = String(query || '').toLowerCase();
+  return /(^|[^a-z0-9])dsh([^a-z0-9]|$)|deepseek[\s-]?harness|topic=dsh/i.test(q) ? 'dsh' : 'general';
+}
+
+/** Select up to maxDiscovered: at least dshQuota seats for DSH candidates, remainder for general DeepSeek. */
+export function selectDiscoveryCandidates({ candidates = [], maxDiscovered = 20, dshQuota } = {}) {
+  const max = Math.max(0, Number(maxDiscovered) || 0);
+  const quota = Math.min(max, Math.max(0, dshQuota === undefined ? Math.ceil(max / 2) : Number(dshQuota) || 0));
+  const sorted = [...candidates].sort((a, b) =>
+    (b.stargazersCount || 0) - (a.stargazersCount || 0)
+    || String(b.pushedAt || '').localeCompare(String(a.pushedAt || ''))
+    || String(a.fullName || '').localeCompare(String(b.fullName || '')));
+  const dsh = sorted.filter((c) => c.bucket === 'dsh');
+  const general = sorted.filter((c) => c.bucket !== 'dsh');
+  const picked = [];
+  const used = new Set();
+  const add = (items, limit) => {
+    let n = limit;
+    for (const it of items) {
+      if (n <= 0 || picked.length >= max) break;
+      const k = String(it.fullName || '').toLowerCase();
+      if (!k || used.has(k)) continue;
+      picked.push(it);
+      used.add(k);
+      n--;
+    }
+  };
+  add(dsh, quota);
+  add(general, max - picked.length);
+  // If the general bucket is short, use remaining seats for extra DSH candidates.
+  if (picked.length < max) add(dsh, max - picked.length);
+  return picked;
 }
 
 export async function discoverRepositories({ cfg, state, now = new Date(), log = () => {} }) {
@@ -356,11 +401,15 @@ export async function discoverRepositories({ cfg, state, now = new Date(), log =
   const ownerLower = String(cfg.owner || '').toLowerCase();
   const dedup = new Map();
   const errors = [];
+  const perQueryKeep = Math.max(1, Number(cfg.discoveryPerQueryKeep) || 5);
   for (const entry of cfg.discoveryQueries || []) {
     const q = typeof entry === 'string' ? { query: entry, minStars: 0 } : entry;
     try {
       const list = searchRepoQuery({ query: q.query, minStars: q.minStars || 0, pushedSince: q.pushedSince === null ? null : pushedSince, limit: q.limit || cfg.discoveryLimitPerQuery || 50 });
+      const bucket = queryBucket(q.query);
+      let keptForQuery = 0;
       for (const r of list || []) {
+        if (keptForQuery >= perQueryKeep) break;
         if (!r?.fullName) continue;
         if (r.isArchived || r.isFork) continue;
         const lower = r.fullName.toLowerCase();
@@ -369,20 +418,31 @@ export async function discoverRepositories({ cfg, state, now = new Date(), log =
         if (seen[lower]) continue;
         // Topic/keyword search is noisy; keep only repos that name DeepSeek/DSH themselves.
         if (!isRelevantRepo(r)) continue;
-        if (dedup.has(lower)) continue;
+        if (dedup.has(lower)) {
+          const existing = dedup.get(lower);
+          if (bucket === 'dsh' && existing.bucket !== 'dsh') {
+            existing.bucket = 'dsh';
+            existing.sourceQuery = q.query;
+          }
+          continue;
+        }
         dedup.set(lower, {
           fullName: r.fullName, stargazersCount: r.stargazersCount || 0, updatedAt: r.updatedAt || '',
-          pushedAt: r.pushedAt || '', openIssuesCount: r.openIssuesCount ?? 0, url: r.url || `https://github.com/${r.fullName}`, description: r.description || ''
+          pushedAt: r.pushedAt || '', openIssuesCount: r.openIssuesCount ?? 0, url: r.url || `https://github.com/${r.fullName}`, description: r.description || '',
+          bucket, sourceQuery: q.query,
         });
+        keptForQuery++;
       }
     } catch (e) {
       errors.push(`discovery 「${q.query}」: ${e.message}`);
     }
   }
-  const all = [...dedup.values()].sort((a, b) => b.stargazersCount - a.stargazersCount);
-  const found = all.slice(0, cfg.maxDiscovered || 12);
+  const all = [...dedup.values()];
+  const allDsh = all.filter((c) => c.bucket === 'dsh').length;
+  const found = selectDiscoveryCandidates({ candidates: all, maxDiscovered: cfg.maxDiscovered || 12, dshQuota: cfg.discoveryDshQuota });
   for (const f of found) seen[f.fullName.toLowerCase()] = now.toISOString();
-  log(`discovery: ${all.length} unseen candidates, ${found.length} kept`);
+  const foundDsh = found.filter((c) => c.bucket === 'dsh').length;
+  log(`discovery: ${all.length} unseen candidates (${allDsh} dsh / ${all.length - allDsh} general), ${found.length} kept (${foundDsh} dsh / ${found.length - foundDsh} general)`);
   const nextDiscovery = { at: now.toISOString(), nextCheckAt: new Date(now.getTime() + (cfg.discoveryEveryDays || 7) * 86400000).toISOString(), seen: pruneSeen(seen, 3000), lastFound: found };
   return { discovery: { ran: true, found }, nextDiscovery, errors };
 }

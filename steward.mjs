@@ -486,12 +486,20 @@ export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(
   const memo = truncate(note || 'done', 400);
   st.handled = st.handled || {};
   st.actions = st.actions || {};
-  const isExternal = external === undefined ? !/^gm:/i.test(k) : !!external;
-  if (!isExternal && /^gh:/i.test(k)) {
-    throw new Error('gh: key 不能标记为 --non-external；只有 gm: 草稿或非 gh 记录可不计入对外动作，对外动作请用对应 issue/PR 的 gh:own:* 或 gh:mention:* key');
-  }
-  if (isExternal && !/^gh:(?:own|mention):[^#\s]+#\d+$/i.test(k)) {
-    throw new Error('对外动作只接受 gh:own:<owner>/<repo>#<n> 或 gh:mention:<owner>/<repo>#<n> 的 issue/PR key；gh:notif:* 仅用于通知登记，不计作对外动作，请改用对应 issue/PR key');
+  let isExternal;
+  if (/^gh:notif:/i.test(k)) {
+    if (external !== false) {
+      throw new Error('gh:notif:* 仅用于登记通知已处理，请加 --non-external；对外动作请用对应 issue/PR 的 gh:own:* 或 gh:mention:* key');
+    }
+    isExternal = false;
+  } else {
+    isExternal = external === undefined ? !/^gm:/i.test(k) : !!external;
+    if (!isExternal && /^gh:/i.test(k)) {
+      throw new Error('gh: key 不能标记为 --non-external；只有 gm: 草稿、gh:notif:* 通知登记或非 gh 记录可不计入对外动作，对外动作请用对应 issue/PR 的 gh:own:* 或 gh:mention:* key');
+    }
+    if (isExternal && !/^gh:(?:own|mention):[^#\s]+#\d+$/i.test(k)) {
+      throw new Error('对外动作只接受 gh:own:<owner>/<repo>#<n> 或 gh:mention:<owner>/<repo>#<n> 的 issue/PR key');
+    }
   }
   const configuredLimit = (() => {
     try { return loadConfig().maxExternalActionsPerDay; }
@@ -543,7 +551,10 @@ export function statusSummary(state = loadState()) {
     lastRunAt: state.lastRunAt,
     lastRun: last,
     handledCount: Object.keys(state.handled || {}).length,
-    actionsToday: actionUsage(state),
+    actionsToday: actionUsage(state, { limit: resolveDailyActionLimit((() => {
+      try { return loadConfig().maxExternalActionsPerDay; }
+      catch { return undefined; }
+    })()) }),
     discovery: state.discovery ? { at: state.discovery.at, nextCheckAt: state.discovery.nextCheckAt, seen: Object.keys(state.discovery.seen || {}).length } : null,
     gmailCachedRows: state.lastGmail?.rows?.length || 0,
     report: last ? path.join(PATHS.root, last.report) : null,

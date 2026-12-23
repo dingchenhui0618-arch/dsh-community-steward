@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit } from '../steward.mjs';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
@@ -215,7 +215,10 @@ test('daily external action ledger caps duplicates and accepts non-external reco
   assert.equal(actionUsage(state, { date, limit: 2 }).used, 1);
   await markHandled('gh:own:alice/repo#3', 'opened fix PR', { state, date });
   await assert.rejects(markHandled('gh:own:alice/repo#4', 'observed gh only', { state, date, external: false }), /不能标记为 --non-external/);
-  await assert.rejects(markHandled('gh:notif:123', 'notification handled', { state, date }), /gh:own:<owner>\/<repo>#<n>/);
+  await assert.rejects(markHandled('gh:notif:123', 'notification handled', { state, date }), /--non-external/);
+  const notif = await markHandled('gh:notif:123', 'CI notification observed', { state, date, external: false });
+  assert.equal(notif.external, false);
+  assert.equal(actionUsage(state, { date, limit: 2 }).used, 2);
   await assert.rejects(markHandled('gh:own:alice/repo#4', 'third action', { state, date }), /已达上限/);
   assert.equal(threadIdOf('gh:own:alice/repo#1'), threadIdOf('gh:mention:alice/repo#1'));
   assert.equal(actionUsage(state, { date, limit: 2 }).remaining, 0);
@@ -239,4 +242,5 @@ test('daily action limit respects explicit 0 as disabled and unmark releases the
   assert.equal(released.action, 'unmarked');
   assert.equal(released.released, 1);
   assert.equal(actionUsage(state, { date, limit: 2 }).used, 0);
+  assert.equal(statusSummary(freshState()).actionsToday.limit, resolveDailyActionLimit(loadConfig().maxExternalActionsPerDay));
 });

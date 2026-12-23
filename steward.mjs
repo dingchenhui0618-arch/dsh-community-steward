@@ -32,7 +32,32 @@ export function loadWatchlist() {
 }
 
 export function freshState() {
-  return { version: 1, initializedAt: null, lastRunAt: null, baselines: {}, handled: {}, history: [], lastGmail: null, discovery: null };
+  return { version: 1, initializedAt: null, lastRunAt: null, baselines: {}, handled: {}, actions: {}, history: [], lastGmail: null, discovery: null };
+}
+
+export const DEFAULT_DAILY_EXTERNAL_ACTIONS = 2;
+
+/** Normalize issue/PR keys to one thread id so multiple keys for the same thread collide. */
+export function threadIdOf(key) {
+  const k = String(key || '').trim();
+  const m = /^gh:(?:own|mention):([^#\s]+)#(\d+)$/i.exec(k);
+  return m ? `gh:thread:${m[1].toLowerCase()}#${m[2]}` : k.toLowerCase();
+}
+
+export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), limit = DEFAULT_DAILY_EXTERNAL_ACTIONS } = {}) {
+  const max = Number(limit);
+  const cap = Number.isFinite(max) && max >= 0 ? max : DEFAULT_DAILY_EXTERNAL_ACTIONS;
+  const entries = Array.isArray(state?.actions?.[date]) ? state.actions[date] : [];
+  return { date, used: entries.length, limit: cap, remaining: Math.max(0, cap - entries.length) };
+}
+
+function pruneActions(actions, keepDays = 30) {
+  const dates = Object.keys(actions || {}).sort();
+  if (dates.length <= keepDays) return actions;
+  const drop = new Set(dates.slice(0, dates.length - keepDays));
+  const next = {};
+  for (const d of dates) if (!drop.has(d)) next[d] = actions[d];
+  return next;
 }
 
 export function loadState() {
@@ -285,6 +310,7 @@ export function classify(input = {}) {
     discovered: (discovery.found || []).length,
     discoveryRan: !!discovery.ran,
   };
+  const actionsToday = actionUsage(state, { date: dateOnlyShanghai(now), limit: cfg.maxExternalActionsPerDay ?? DEFAULT_DAILY_EXTERNAL_ACTIONS });
   const data = {
     date: dateOnlyShanghai(now),
     generatedAt: iso,
@@ -295,6 +321,7 @@ export function classify(input = {}) {
     gmail: gmailOut,
     watchlist: watchOut,
     discovery: { ran: !!discovery.ran, found: discovery.found || [] },
+    actionsToday,
     errors: outErrors,
   };
   return { data, nextBaselines, counts, baseline: baselineRun, gmailRows: gRows };
@@ -446,24 +473,49 @@ function appendActionLog(date, text) {
   return p;
 }
 
-export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(new Date()), state } = {}) {
+export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(new Date()), state, external } = {}) {
   const k = String(key || '').trim();
   if (!k) throw new Error('mark 需要 key（见报告的 `gh:…` / `gm:…` 反引号项）');
   const st = state || loadState();
   const memo = truncate(note || 'done', 400);
   st.handled = st.handled || {};
+  st.actions = st.actions || {};
+  const isExternal = external === undefined ? !/^gm:/i.test(k) : !!external;
+  const limit = (() => {
+    try { return Number(loadConfig().maxExternalActionsPerDay) || DEFAULT_DAILY_EXTERNAL_ACTIONS; }
+    catch { return DEFAULT_DAILY_EXTERNAL_ACTIONS; }
+  })();
+  const threadId = threadIdOf(k);
+  if (isExternal) {
+    const dayEntries = Array.isArray(st.actions[date]) ? st.actions[date] : [];
+    const dup = dayEntries.find((e) => e.threadId === threadId);
+    if (dup) throw new Error(`同一线程今天已执行过对外动作（${dup.key}）；不重复处理`);
+    if (dayEntries.length >= limit) throw new Error(`今日对外动作已达上限（${dayEntries.length}/${limit}）；其余只观察或报告，明天再做`);
+  }
   st.handled[k] = { note: memo, at: nowIso() };
-  if (state) return st.handled[k]; // in-memory only (tests)
+  if (isExternal) {
+    st.actions[date] = [...(Array.isArray(st.actions[date]) ? st.actions[date] : []), { key: k, threadId, at: nowIso(), note: memo }];
+    st.actions = pruneActions(st.actions);
+  }
+  const usage = actionUsage(st, { date, limit });
+  if (state) return { ...st.handled[k], action: 'marked', external: isExternal, usage }; // in-memory only (tests)
   saveState(st);
   const logPath = appendActionLog(date, '');
   appendFileSync(logPath, `- ${localTimeShanghai(new Date())} \`${k}\` — ${memo}\n`, 'utf8');
-  return { ...st.handled[k], logPath, action: 'marked' };
+  return { ...st.handled[k], logPath, action: 'marked', external: isExternal, usage };
 }
 
 export function unmarkHandled(key) {
   const st = loadState();
   const k = String(key || '').trim();
-  if (st.handled && st.handled[k]) { delete st.handled[k]; saveState(st); return { action: 'unmarked', key: k }; }
+  let released = 0;
+  for (const d of Object.keys(st.actions || {})) {
+    const before = Array.isArray(st.actions[d]) ? st.actions[d].length : 0;
+    st.actions[d] = (st.actions[d] || []).filter((e) => e.key !== k);
+    released += before - st.actions[d].length;
+  }
+  if (st.handled && st.handled[k]) { delete st.handled[k]; saveState(st); return { action: 'unmarked', key: k, released }; }
+  if (released) saveState(st);
   return { action: 'not-found', key: k };
 }
 
@@ -474,6 +526,7 @@ export function statusSummary(state = loadState()) {
     lastRunAt: state.lastRunAt,
     lastRun: last,
     handledCount: Object.keys(state.handled || {}).length,
+    actionsToday: actionUsage(state),
     discovery: state.discovery ? { at: state.discovery.at, nextCheckAt: state.discovery.nextCheckAt, seen: Object.keys(state.discovery.seen || {}).length } : null,
     gmailCachedRows: state.lastGmail?.rows?.length || 0,
     report: last ? path.join(PATHS.root, last.report) : null,
@@ -500,8 +553,8 @@ function printHelp() {
     '',
     '用法：',
     '  node steward.mjs collect [--force-discovery] [--no-gmail] [--title 备注]  采集并生成 reports/<date>.md',
-    '  node steward.mjs mark <key> "<一句话结果>"                              标记已处理并记入 reports/<date>.actions.md',
-    '  node steward.mjs unmark <key>                                            取消已处理标记',
+    '  node steward.mjs mark <key> "<一句话结果>" [--non-external]             标记已处理；gh 项计每日对外动作（≤上限、同线程 1 次），gm 草稿不计',
+    '  node steward.mjs unmark <key>                                            取消已处理标记并释放当日动作账本',
     '  node steward.mjs gmail-read <gm:key>                                     用真实浏览器打开该会话并取正文/链接',
     '  node steward.mjs status [--json]                                         查看上次采集与已处理计数',
     '  node steward.mjs discover                                                立即刷新一次生态发现',
@@ -533,8 +586,11 @@ async function main() {
   }
   if (cmd === 'mark') {
     const [key, ...noteParts] = rest;
-    const r = await markHandled(key, noteParts.join(' ') || 'done');
-    console.log(`[steward] marked ${key}: ${r.note} (log: ${r.logPath})`);
+    const nonExternal = noteParts.includes('--non-external');
+    const note = noteParts.filter((x) => x !== '--non-external').join(' ') || 'done';
+    const r = await markHandled(key, note, { external: nonExternal ? false : undefined });
+    if (r.external) console.log(`[steward] marked ${key}: ${r.note} (今日对外动作 ${r.usage.used}/${r.usage.limit}，剩余 ${r.usage.remaining}; log: ${r.logPath})`);
+    else console.log(`[steward] marked ${key}: ${r.note} (非对外动作记录，不计入每日上限; log: ${r.logPath})`);
     return;
   }
   if (cmd === 'unmark') { console.log(`[steward] ${JSON.stringify(unmarkHandled(rest[0]))}`); return; }
@@ -542,6 +598,7 @@ async function main() {
     const r = await gmailRead(rest[0]);
     console.log(`[steward] opened: ${r.url || '(url unknown)'}`);
     console.log(`[steward] body saved: ${r.outFile}`);
+    if (r.wasUnread) console.log(`[steward] 原为未读；已尝试标回未读: ${r.restoredUnread ? '成功' : '未确认（请手动标回未读并汇报）'}`);
     console.log('');
     console.log(r.text);
     return;

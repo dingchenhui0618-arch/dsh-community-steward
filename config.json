@@ -2,7 +2,8 @@
   "owner": "dingchenhui0618-arch",
   "maxGmailRows": 50,
   "maxOwnItems": 25,
-  "maxDiscovered": 12,
+  "maxExternalActionsPerDay": 2,
+  "maxDiscovered": 20,
   "discoveryEveryDays": 7,
   "discoveryPushedWithinDays": 120,
   "discoveryLimitPerQuery": 50,
@@ -20,12 +21,60 @@
       "minStars": 3
     },
     {
+      "query": "--topic=dsh-plugin",
+      "minStars": 20
+    },
+    {
+      "query": "deepseek in:name,description",
+      "minStars": 50
+    },
+    {
+      "query": "--topic=deepseek",
+      "minStars": 30
+    },
+    {
+      "query": "deepseek api in:name,description",
+      "minStars": 30
+    },
+    {
+      "query": "deepseek r1 in:name,description",
+      "minStars": 30
+    },
+    {
+      "query": "deepseek v3 in:name,description",
+      "minStars": 30
+    },
+    {
+      "query": "deepseek v4 in:name,description",
+      "minStars": 30
+    },
+    {
+      "query": "deepseek agent in:name,description",
+      "minStars": 20
+    },
+    {
+      "query": "deepseek rag in:name,description",
+      "minStars": 20
+    },
+    {
       "query": "deepseek plugin in:name,description",
       "minStars": 3
     },
     {
-      "query": "--topic=dsh-plugin",
+      "query": "deepseek inference in:name,description",
       "minStars": 20
+    },
+    {
+      "query": "deepseek training in:name,description",
+      "minStars": 20
+    },
+    {
+      "query": "deepseek ocr in:name,description",
+      "minStars": 20
+    },
+    {
+      "query": "deepseek mcp in:name,description",
+      "minStars": 10
     }
   ],
   "bulkSenderPatterns": [],

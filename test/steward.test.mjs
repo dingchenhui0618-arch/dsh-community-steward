@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState } from '../steward.mjs';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
@@ -178,4 +178,43 @@ test('discovery relevance requires DeepSeek / DSH in repo name or description', 
   assert.equal(isRelevantRepo({ fullName: 'someone/cool-tool', description: 'DeepSeek model plugin for editors' }), true);
   assert.equal(isRelevantRepo({ fullName: 'morluto/rea', description: 'Reverse engineer anything, Reimagine everything.' }), false);
   assert.equal(isRelevantRepo({ fullName: 'some/other', description: 'A generic AI plugin ecosystem' }), false);
+});
+
+test('broad scope covers DeepSeek infrastructure, inference, training, and apps beyond DSH', () => {
+  for (const repo of [
+    { fullName: 'deepseek-ai/DeepInfer', description: 'Large-scale inference framework for DeepSeek models' },
+    { fullName: 'deepseek-ai/DeepEP', description: 'Efficient expert-parallel communication library' },
+    { fullName: 'antirez/ds4', description: 'DeepSeek 4 Flash and PRO local inference engine' },
+    { fullName: 'EdgeTypE/better-deepseek', description: 'Browser extension that supercharges DeepSeek Chat' },
+  ]) assert.equal(isRelevantRepo(repo), true, repo.fullName);
+});
+
+test('configured patrol includes general DeepSeek watchlist and discovery beyond harness', () => {
+  const cfg = loadConfig();
+  const watch = loadWatchlist();
+  const queries = cfg.discoveryQueries.map((q) => (typeof q === 'string' ? q : q.query));
+  for (const keyword of ['deepseek in:name,description', 'deepseek inference', 'deepseek training', 'deepseek agent', 'deepseek rag']) {
+    assert.ok(queries.some((q) => q === keyword || q.startsWith(`${keyword} `)), `missing discovery query: ${keyword}`);
+  }
+  const repos = new Set(watch.map((w) => w.repo));
+  for (const repo of ['deepseek-ai/DeepInfer', 'antirez/ds4', 'huggingface/open-r1', 'lessweb/deepcode-cli', 'EdgeTypE/better-deepseek']) {
+    assert.ok(repos.has(repo), `missing watchlist repo: ${repo}`);
+  }
+  assert.ok(watch.length >= 30, 'watchlist should cover both DSH and the broader DeepSeek ecosystem');
+});
+
+test('daily external action ledger caps duplicates and accepts non-external records', async () => {
+  const state = freshState();
+  const date = '2026-12-23';
+  const a = await markHandled('gh:own:alice/repo#1', 'commented', { state, date });
+  assert.equal(a.external, true);
+  assert.deepEqual(a.usage, { date, used: 1, limit: 2, remaining: 1 });
+  await assert.rejects(markHandled('gh:mention:alice/repo#1', 'duplicate thread', { state, date }), /同一线程/);
+  const nonExternal = await markHandled('gh:own:alice/repo#2', 'observed only', { state, date, external: false });
+  assert.equal(nonExternal.external, false);
+  assert.equal(actionUsage(state, { date, limit: 2 }).used, 1);
+  await markHandled('gh:own:alice/repo#3', 'opened fix PR', { state, date });
+  await assert.rejects(markHandled('gh:own:alice/repo#4', 'third action', { state, date }), /已达上限/);
+  assert.equal(threadIdOf('gh:own:alice/repo#1'), threadIdOf('gh:mention:alice/repo#1'));
+  assert.equal(actionUsage(state, { date, limit: 2 }).remaining, 0);
 });

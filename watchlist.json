@@ -70,5 +70,77 @@
   {
     "repo": "deepseek-ai/DeepSeek-R1",
     "why": "DeepSeek 模型仓库"
+  },
+  {
+    "repo": "deepseek-ai/DeepInfer",
+    "why": "官方 · 大规模 DeepSeek 模型推理框架"
+  },
+  {
+    "repo": "deepseek-ai/3FS",
+    "why": "官方 · 高性能分布式文件系统"
+  },
+  {
+    "repo": "deepseek-ai/FlashMLA",
+    "why": "官方 · 高效 MLA 注意力内核"
+  },
+  {
+    "repo": "deepseek-ai/DeepEP",
+    "why": "官方 · 专家并行（MoE）通信库"
+  },
+  {
+    "repo": "deepseek-ai/DeepGEMM",
+    "why": "官方 · GPU GEMM / BLAS 内核库"
+  },
+  {
+    "repo": "deepseek-ai/TileKernels",
+    "why": "官方 · TileLang 内核库"
+  },
+  {
+    "repo": "deepseek-ai/DeepSeek-OCR",
+    "why": "官方 · OCR 与视觉压缩模型"
+  },
+  {
+    "repo": "deepseek-ai/awesome-deepseek-agent",
+    "why": "官方 · DeepSeek Agent 生态清单"
+  },
+  {
+    "repo": "deepseek-ai/chat-demo",
+    "why": "官方 · DeepSeek Chat Demo"
+  },
+  {
+    "repo": "antirez/ds4",
+    "why": "DeepSeek 4 Flash / PRO 本地推理引擎"
+  },
+  {
+    "repo": "unslothai/unsloth",
+    "why": "DeepSeek 等大模型本地训练与微调（高星）"
+  },
+  {
+    "repo": "huggingface/open-r1",
+    "why": "DeepSeek-R1 开源复现与强化学习训练"
+  },
+  {
+    "repo": "lessweb/deepcode-cli",
+    "why": "面向 DeepSeek v4 的终端编码助手"
+  },
+  {
+    "repo": "paean-ai/deeptide",
+    "why": "为 DeepSeek 打造的 macOS 原生编码 Agent"
+  },
+  {
+    "repo": "EdgeTypE/better-deepseek",
+    "why": "增强 DeepSeek Chat 的浏览器扩展"
+  },
+  {
+    "repo": "NIyueeE/ds-free-api",
+    "why": "DeepSeek 网页端 API 代理"
+  },
+  {
+    "repo": "Vizards/deepseek-v4-for-copilot",
+    "why": "在 Copilot Chat 使用 DeepSeek V4 的扩展"
+  },
+  {
+    "repo": "aattaran/deepclaude",
+    "why": "用 DeepSeek V4 驱动 Claude Code 风格 Agent 循环"
   }
 ]

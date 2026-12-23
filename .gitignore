@@ -1,0 +1,10 @@
+node_modules/
+.tmp/
+state/
+reports/
+drafts/
+work/
+*.log
+.env
+.env.*
+*.local.json

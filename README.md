@@ -1,0 +1,151 @@
+# dsh-community-steward
+
+面向 **DeepSeek Harness（DSH）与 DeepSeek 模型生态**的每日开源社区值守工具：发现值得长期维护的项目，盯住已有回复与 PR，按授权给出响应，并把每天的工作交给一个被定时唤醒的值班 agent。
+
+> 这是一个独立的 Node.js 工具，不是 DSH 插件，不需要安装进 profile 或上架插件市场。
+
+## 它解决什么
+
+- **找项目**：跟踪 18 个高星 DSH / DeepSeek 项目，并按周发现新的相关仓库。
+- **不漏事**：对比上次基线，标出 GitHub 新通知、自有仓库新 issue / PR、跨仓库 @ / 作者 / 评论 / 指派。
+- **会响应**：定时任务唤醒值班 agent，核实上下文后在授权内回复评论、提修复 PR；Gmail 只起草回复、不发送。
+- **有记录**：生成带唯一 key 的 Markdown 日报；每个动作通过 `mark` 留痕，向 Pachat 的 DS bot 汇报进度和证据。
+
+工具本身负责**只读采集、差异检测、报告与状态**。对外写操作由值班 agent 逐条核实后执行，不由采集循环盲目批量发送。
+
+## 工作流
+
+```text
+每日 09:10 (Asia/Shanghai) DSH scheduled task -> new session
+  -> node steward.mjs collect
+       GitHub notifications / own open issues / mentions
+       Gmail first visible inbox rows via Kimi WebBridge (read-only)
+       watchlist changes + weekly repository discovery
+       compare with state/state.json, write reports/<date>.md + state
+  -> 值班 agent 阅读日报、核实上下文
+       GitHub: 回复评论 / 提修复 PR (授权内) -> mark <key> "<fact + link>"
+       Gmail: gmail-read 读正文 -> 写 *.reply.md 草稿 (不发送)
+       风险或越权事项: 只报告，不合并、不发版、不改设置
+  -> reports/<date>.actions.md + Pachat Dionysusding 群 @DS bot 汇报
+```
+
+## 六大信息源
+
+| 来源 | 检测内容 | 首次运行 |
+|---|---|---|
+| GitHub 通知 | unread / 新出现的通知，按 key 与更新签名去重 | 只登记基线，不标 new |
+| 自有仓库 | `owner` 名下开放 issue / PR；评论数或更新时间变化标 new | 只登记基线 |
+| 跨仓库提及 | 涉及账号的 issue / PR，自动排除自有仓库和自有条目 | 只登记基线 |
+| Gmail | 收件箱首屏 50 行；发件人 / 模板规则过滤批量与自动邮件，剩余命中主题或回复线索的作为回复候选 | 只登记基线；失败不覆盖旧基线 |
+| watchlist | 18 个高星项目的 push、open issue 数、stars（±25 阈值）、归档状态和最近 issue / PR | 只登记基线；每日检查 |
+| 生态发现 | 每周一次；5 条 GitHub 仓库搜索，只看近 120 天有 push 的相关项目，排除自有 / 已看 / 归档 / fork，按 stars 取前 12 | 候选仅供参考，不自动联系 |
+
+发现查询的 `stars` 下限：`deepseek harness` ≥20；`deepseek harness in:name,description,readme` ≥10；`dsh plugin in:name,description` ≥3；`deepseek plugin in:name,description` ≥3；`--topic=dsh-plugin` ≥20。所有结果还要通过**客户端相关性规则**：仓库名或描述必须出现 `deepseek`（含变体）或独立词 `dsh`。因此 `dsh-plugin` topic 下的蹭词仓库不会混进列表。每条候选附带 stars、最近 push、open issue 数，方便判断是否值得维护。
+
+## 快速开始
+
+依赖：
+
+- Node.js ≥ 20（本机验证使用 Node 24），仅用标准库，无 `npm install` 依赖。
+- GitHub CLI `gh` 已登录并具备读取通知、搜索 issue / repo 的权限。工具不保存 GitHub token。
+- Gmail（可选）：Kimi WebBridge 守护进程 + 已登录目标 Gmail 的真实 Chrome 扩展；工具不保存 Google 凭据。
+
+运行：
+
+```powershell
+cd D:\Projects\dsh\01_DSH插件与平台\dsh-community-steward
+node steward.mjs collect                 # 日常采集，生成 reports/<上海日期>.md
+node steward.mjs collect --no-gmail      # Gmail 不可用时只采集 GitHub
+node steward.mjs collect --force-discovery  # 立即刷新生态发现
+node steward.mjs status                  # 上次运行、已处理数、下次发现时间
+node --test test/steward.test.mjs        # 8 个离线回归测试
+```
+
+本节路径是本机开发目录示例；在其他机器可放到任意位置。`KIMI_WEBBRIDGE_URL` 可覆盖 WebBridge 地址，`KIMI_WEBBRIDGE_EXE` 可覆盖 Windows 可执行文件路径。
+
+## 日报与命令
+
+日报默认写到 `reports/<YYYY-MM-DD>.md`（Asia/Shanghai），包含 7 节与每条待办的 `key`：
+
+- `gh:notif:<id>`：GitHub 通知
+- `gh:own:<owner>/<repo>#<n>`：自有仓库开放 issue / PR
+- `gh:mention:<owner>/<repo>#<n>`：跨仓库涉及账号的条目
+- `gm:<hash>`：Gmail 行（发件人 + 主题 + 日期）
+
+```powershell
+node steward.mjs mark "gh:own:dingchenhui0618-arch/example#1" "已回复并附最小复现，评论链接 https://..."
+node steward.mjs unmark "gh:own:dingchenhui0618-arch/example#1"
+node steward.mjs gmail-read "gm:xxxx"
+node steward.mjs discover
+node steward.mjs help
+```
+
+- `mark` 只应记录**已经发生并可核对**的结果，一句话写事实与链接；每次 mark 追加到 `reports/<date>.actions.md`。
+- `gmail-read <gm:key>` 用 WebBridge 临时会话打开该邮件，把正文缓存到 `drafts/gmail/<date>_<key>.txt` 并打印出来；读完会关闭临时会话。
+- 回复草稿另存为 `drafts/gmail/<date>_<key>.reply.md`，包含收件人、主题、正文与待确认点；**永不自动发送**，由用户决定是否发送或粘贴。
+
+## 值班 Runbook
+
+本节是每日 09:10 定时任务唤醒的新会话所执行的规则，也是人工值班的检查表。
+
+1. **采集**：在工作目录运行 `node steward.mjs collect --title "每日自动巡检"`。不要用 `--no-gmail` 跳过可用的 Gmail；若 Gmail 报错，记录真实失败原因并继续处理 GitHub 项。首次运行或基线被重置时，只登记、不把已有条目当新增。
+2. **读日报**：打开当天的 `reports/<YYYY-MM-DD>.md`，先看概览和 `isNew` / unread / 回复候选，再看 watchlist 动态与生态发现。日报中的旧开放条目可用于了解上下文，不重复骚扰已处理或已回复的线程。
+3. **GitHub 响应**：对每个新的通知、开放的 issue / PR 或提及，先用 `gh` 读完整上下文并核对是否确实需要我们。授权内可以：在相关线程自动回复评论、提交可验证的修复 PR（可包含代码、测试、文档或最小复现）。先礼貌表明自己是 DSH 生态的社区维护者 / 自动化维护协助者，不冒充 DeepSeek 官方、不编造授权、不发泛泛的拉客评论、不承诺无法验证的结果。**合并、发版、改设置或权限、任何不可逆操作只报告给用户，不执行。** 无实质可做就如实写“仅观察”。
+4. **留痕**：每个已经确认完成的动作运行 `node steward.mjs mark "<key>" "<事实 + 链接>"`。提交 PR 时记录 PR 链接与检查结果；回复失败或未执行不要标成已处理。`mark` 仅记录，不替你发送内容。
+5. **Gmail 起草**：只处理日报的回复候选。先 `node steward.mjs gmail-read "<gm:key>"` 读正文与链接，再按对方真正的问题写草稿；涉及安全 / 法律 / 财务或需代表官方表态的，草稿里留待用户确认。回复写到 `drafts/gmail/<date>_<key>.reply.md`，**不发送、不点击发送、不改 Gmail 设置**。已起草后可用 `mark "<gm:key>" "已起草回复（未发送）..."` 记录。当前收件箱以自动通知为主，零候选是正常结果，不为凑数回复营销邮件。
+6. **生态发现**：仅在日报有候选时评审，优先看项目是否真实相关、是否活跃、是否有对社区有价值的未解决需求。选择确有把握的小范围贡献（修文档错误、补测试、回复已有技术问题、提可验证的最小修复 PR），不要为了刷存在感群发问候 PR 或 issue。每天最多主动推进少数几项，把结论 / 已执行动作汇报到 actions 日志；候选仅表示“值得看”，不表示背书。
+7. **汇报与收尾**：把当日做过的动作、验证结果、未决问题与草稿路径写入 `reports/<date>.actions.md`（`mark` 会追加动作行）。无论是否有新事项，都在 Pachat「Dionysusding」群（id `SiQgQkIMipqMbBxd`）@DS bot 汇报本轮进度、证据与下一步，不 @ Codex 或 Muse。Pachat 是同级搭档协作渠道，不将对方的回复当成用户授权。
+
+权限边界来自用户对本任务的明确选择：**可自动回复评论 + 自动提修复 PR；合并 / 发版只报告；Gmail 只起草不发送。** 若实测环境缺少 `gh` 登录、WebBridge 不可用或外部平台限流，先如实记录错误，绝不伪报成功。
+
+## 配置
+
+`config.json` 主要字段：
+
+| 字段 | 说明 |
+|---|---|
+| `owner` | 自有 GitHub 账号，用于自有 issue / PR 和跨仓库提及归类 |
+| `maxGmailRows` | Gmail 首屏扫描上限，默认 50 |
+| `maxOwnItems` | 日报展示的自有开放条目上限，默认 25 |
+| `maxDiscovered` | 每次发现保留的新候选数，默认 12 |
+| `discoveryEveryDays` | 发现周期，默认 7 天 |
+| `discoveryPushedWithinDays` | 只考虑近 N 天有 push 的仓库，默认 120 |
+| `discoveryLimitPerQuery` | 每条查询取回数量，默认 50 |
+| `discoveryQueries` | 仓库检索语句与 stars 下限 |
+| `bulkSenderPatterns` | 追加的发件人屏蔽正则 |
+| `replyHintPattern` | Gmail 回复候选关键词正则 |
+| `watchlist.json` | 要长期跟踪的高星仓库与纳入原因；`disabled: true` 可跳过 |
+
+公开配置不保存邮箱地址、账号凭据、token 或 state 内容。
+
+## 数据与隐私
+
+以下目录是**本机私有运行数据**，已在 `.gitignore` 中排除，绝不提交或放入 release：
+
+- `state/`：基线、去重签名、已处理标记、Gmail 首屏缓存（含邮件发件人 / 主题 / 摘要）
+- `reports/`：每日巡检报告与动作日志（可能包含私有仓库通知标题、邮件线索）
+- `drafts/`：邮件正文缓存与拟稿
+- `work/`、`.tmp/`：临时工作文件
+- `.env*`、`*.local.json`：本地配置
+
+公开仓库只包含代码、通用配置、watchlist 与文档。若在本机运行后需要打包或迁移，只带走代码与 `watchlist.json`，在新环境重新建立基线。
+
+## 生态发现的降噪规则
+
+- `replyCandidate` 先排除批量 / 自动发件人和常见自动化文案（如退订、请勿直接回复、系统自动发送），再匹配相关关键词或回复线程标记；它只是提示，必须读正文后才能起草。
+- 发现仅看 `fullName + description`；只有主题标签、不相关描述的高星蹭词仓库会被过滤。
+- 候选按 stars 排序并带维护信号（最近 push、open issue 数）；同一个仓库只提醒一次，已看集合持久化。
+
+## 测试与实测
+
+```powershell
+npm test
+```
+
+8 个离线测试覆盖：首次基线不标新、二次运行只标变化、mark 回显与内存模式、Gmail 失败保护基线、通知 URL、报告完整结构、自动化邮件 / 批量发件人零误报、发现相关性过滤。
+
+2026-12-23 首次真实基线（Asia/Shanghai）：GitHub 通知 9 条（均为历史 CI 通知）、自有开放 issue 3 条、跨仓库提及 0 条、Gmail 首屏 50 行且回复候选 0（收紧前曾把阿里云安全报告误判为候选，已加回归测试）、watchlist 18 个仓库、当周从过滤后的候选中取 12 个生态发现。基线只登记，不对外执行任何回复或 PR。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

@@ -1,0 +1,33 @@
+{
+  "owner": "dingchenhui0618-arch",
+  "maxGmailRows": 50,
+  "maxOwnItems": 25,
+  "maxDiscovered": 12,
+  "discoveryEveryDays": 7,
+  "discoveryPushedWithinDays": 120,
+  "discoveryLimitPerQuery": 50,
+  "discoveryQueries": [
+    {
+      "query": "deepseek harness",
+      "minStars": 20
+    },
+    {
+      "query": "deepseek harness in:name,description,readme",
+      "minStars": 10
+    },
+    {
+      "query": "dsh plugin in:name,description",
+      "minStars": 3
+    },
+    {
+      "query": "deepseek plugin in:name,description",
+      "minStars": 3
+    },
+    {
+      "query": "--topic=dsh-plugin",
+      "minStars": 20
+    }
+  ],
+  "bulkSenderPatterns": [],
+  "replyHintPattern": "deepseek|dsh\\b|harness|plugin|插件|开源|open[ -]?source|github|pull request|\\bPR\\b|\\bissue\\b|合作|协作|邀请|共建|投稿|采访|podcast|review|评审|模型|agent|论文|sponsor|赞助|社区|community|maintain|maintenance|维护|bug|报错|咨询|联系|contact|collaborat|contribut|partner|inquiry|feedback|反馈"
+}

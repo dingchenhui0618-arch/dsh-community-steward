@@ -1,0 +1,34 @@
+{
+  "name": "dsh-community-steward",
+  "version": "1.0.0",
+  "description": "Daily open-source community steward for the DeepSeek Harness / DeepSeek ecosystem: triage GitHub notifications, patrol high-star projects, draft Gmail replies, and wake a daily maintenance agent.",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "dsh-steward": "steward.mjs"
+  },
+  "scripts": {
+    "start": "node steward.mjs collect",
+    "test": "node --test test/steward.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "open-source",
+    "maintainer",
+    "github",
+    "community"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dingchenhui0618-arch/dsh-community-steward.git"
+  },
+  "homepage": "https://github.com/dingchenhui0618-arch/dsh-community-steward#readme",
+  "bugs": {
+    "url": "https://github.com/dingchenhui0618-arch/dsh-community-steward/issues"
+  }
+}

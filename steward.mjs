@@ -1,0 +1,570 @@
+#!/usr/bin/env node
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  nowIso, sha, gmailRowKey, replyCandidate, dateOnlyShanghai, localTimeShanghai, truncate
+} from './lib/util.mjs';
+import { isRelevantRepo } from './lib/util.mjs';
+import * as github from './lib/github.mjs';
+import * as gmailLib from './lib/gmail.mjs';
+import { renderReport } from './lib/report.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
+export const PATHS = {
+  root: ROOT,
+  config: path.join(ROOT, 'config.json'),
+  watchlist: path.join(ROOT, 'watchlist.json'),
+  stateDir: path.join(ROOT, 'state'),
+  stateFile: path.join(ROOT, 'state', 'state.json'),
+  reportsDir: path.join(ROOT, 'reports'),
+  draftsDir: path.join(ROOT, 'drafts'),
+};
+
+const STAR_DELTA_ALERT = 25;
+
+export function loadConfig() { return JSON.parse(readFileSync(PATHS.config, 'utf8')); }
+
+export function loadWatchlist() {
+  const raw = JSON.parse(readFileSync(PATHS.watchlist, 'utf8'));
+  const list = Array.isArray(raw) ? raw : (raw.repos || []);
+  return list.map((w) => (typeof w === 'string' ? { repo: w, why: '' } : w)).filter((w) => w && w.repo);
+}
+
+export function freshState() {
+  return { version: 1, initializedAt: null, lastRunAt: null, baselines: {}, handled: {}, history: [], lastGmail: null, discovery: null };
+}
+
+export function loadState() {
+  if (!existsSync(PATHS.stateFile)) return freshState();
+  try {
+    return { ...freshState(), ...JSON.parse(readFileSync(PATHS.stateFile, 'utf8')) };
+  } catch (e) {
+    throw new Error(`state.json 读取失败，请先修复或备份后移走：${e.message}`);
+  }
+}
+
+export function saveState(state) {
+  mkdirSync(PATHS.stateDir, { recursive: true });
+  const tmp = PATHS.stateFile + '.tmp';
+  writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+  // rename replaces atomically on the same volume (works on Windows too)
+  renameSync(tmp, PATHS.stateFile);
+}
+
+
+export function repoOf(item) {
+  return item?.repository?.nameWithOwner
+    || item?.repository?.full_name
+    || String(item?.repository_url || '').replace('https://api.github.com/repos/', '')
+    || '';
+}
+
+export function normalizeNotification(n, handledMap = {}) {
+  const repo = n?.repository?.full_name || '';
+  const id = n?.id ?? sha(JSON.stringify([repo, n?.subject?.title, n?.updated_at]), 10);
+  const key = `gh:notif:${id}`;
+  return {
+    key,
+    repo,
+    title: n?.subject?.title || '(无标题)',
+    url: github.notificationHtmlUrl(n),
+    reason: n?.reason || '',
+    type: n?.subject?.type || '',
+    updatedAt: n?.updated_at || '',
+    sig: n?.updated_at || '',
+    unread: !!n?.unread,
+    handled: handledMap[key]?.note || null,
+  };
+}
+
+export function normalizeIssueItem(item, kind, handledMap = {}) {
+  const repo = repoOf(item);
+  const number = item?.number;
+  const key = `gh:${kind}:${repo}#${number}`;
+  return {
+    key,
+    repo,
+    number,
+    title: item?.title || '',
+    url: item?.url || item?.html_url || `https://github.com/${repo}/issues/${number}`,
+    isPullRequest: !!item?.isPullRequest,
+    commentsCount: item?.commentsCount ?? item?.comments ?? 0,
+    updatedAt: item?.updatedAt || item?.updated_at || '',
+    sig: `${item?.commentsCount ?? item?.comments ?? 0}|${item?.updatedAt || item?.updated_at || ''}`,
+    handled: handledMap[key]?.note || null,
+  };
+}
+
+export function normalizeRepoIssue(item) {
+  return {
+    number: item.number,
+    title: item.title || '',
+    url: item.html_url || '',
+    isPullRequest: !!item.pull_request,
+    comments: item.comments ?? 0,
+    updatedAt: item.updated_at || '',
+    state: item.state || 'open',
+  };
+}
+
+function pruneSeen(seen, limit = 1200) {
+  const entries = Object.entries(seen);
+  if (entries.length <= limit) return seen;
+  entries.sort((a, b) => String(a[1]?.firstSeen || a[1] || '').localeCompare(String(b[1]?.firstSeen || b[1] || '')));
+  return Object.fromEntries(entries.slice(entries.length - limit));
+}
+
+/**
+ * Pure reconciliation: compares a fresh snapshot against stored baselines and produces
+ * the report data plus next baselines. No network / disk access here.
+ */
+export function classify(input = {}) {
+  const {
+    cfg = {},
+    state = {},
+    now = new Date(),
+    notifications = [],
+    ownOpen = [],
+    mentions = [],
+    gmail = { ok: false, rows: [], error: 'not collected' },
+    watchlist = [],
+    discovery = { ran: false, found: [] },
+    errors = [],
+  } = input;
+  const iso = (now instanceof Date ? now : new Date(now)).toISOString();
+  const baselines = state.baselines || {};
+  const handledMap = state.handled || {};
+  const baselineRun = Object.keys(baselines).length === 0;
+  const outErrors = [...errors];
+  const nextBaselines = { ...baselines };
+
+  // ---- GitHub notifications ----
+  const firstNotif = !('notifications' in baselines);
+  const prevNotif = firstNotif ? {} : (baselines.notifications?.seen || {});
+  const notifSeen = {};
+  const notifItems = [];
+  for (const n of notifications || []) {
+    const item = normalizeNotification(n, handledMap);
+    const isNew = !firstNotif && prevNotif[item.key] !== item.sig;
+    notifSeen[item.key] = item.sig;
+    item.isNew = isNew;
+    // Report: unread items, anything new/changed, and anything previously touched.
+    if (item.unread || isNew || item.handled) notifItems.push(item);
+  }
+  notifItems.sort((a, b) => Number(b.isNew) - Number(a.isNew) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  nextBaselines.notifications = { checkedAt: iso, seen: notifSeen };
+
+  // ---- Own repositories: open issues & PRs ----
+  const firstOwn = !('ownOpen' in baselines);
+  const prevOwn = firstOwn ? {} : (baselines.ownOpen?.seen || {});
+  const ownSeen = {};
+  const ownItems = [];
+  const ownRefs = new Set();
+  for (const raw of ownOpen || []) {
+    const item = normalizeIssueItem(raw, 'own', handledMap);
+    ownRefs.add(`${item.repo.toLowerCase()}#${item.number}`);
+    item.isNew = !firstOwn && prevOwn[item.key] !== item.sig;
+    ownSeen[item.key] = item.sig;
+    ownItems.push(item);
+  }
+  ownItems.sort((a, b) => Number(b.isNew) - Number(a.isNew) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  const ownShown = ownItems.slice(0, cfg.maxOwnItems || 25);
+  nextBaselines.ownOpen = { checkedAt: iso, seen: ownSeen };
+
+  // ---- Cross-repo mentions / involvement (own repos excluded) ----
+  const firstMentions = !('mentions' in baselines);
+  const prevMentions = firstMentions ? {} : (baselines.mentions?.seen || {});
+  const mentionSeen = {};
+  const mentionItems = [];
+  const ownerLower = String(cfg.owner || '').toLowerCase();
+  for (const raw of mentions || []) {
+    const item = normalizeIssueItem(raw, 'mention', handledMap);
+    const repoOwner = item.repo.split('/')[0].toLowerCase();
+    if (ownerLower && repoOwner === ownerLower) continue;
+    if (ownRefs.has(`${item.repo.toLowerCase()}#${item.number}`)) continue;
+    item.isNew = !firstMentions && prevMentions[item.key] !== item.sig;
+    mentionSeen[item.key] = item.sig;
+    mentionItems.push(item);
+  }
+  mentionItems.sort((a, b) => Number(b.isNew) - Number(a.isNew) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  nextBaselines.mentions = { checkedAt: iso, seen: mentionSeen };
+
+  // ---- Gmail inbox (first visible page) ----
+  let gmailOut;
+  const gRows = [];
+  if (!gmail || !gmail.ok) {
+    gmailOut = { ok: false, error: gmail?.error || 'Gmail scan failed', rows: [] };
+    outErrors.push(`Gmail: ${gmailOut.error}`);
+    // Keep any earlier baseline so the next successful scan continues from it.
+    if (baselines.gmail) nextBaselines.gmail = baselines.gmail;
+  } else {
+    const firstGmail = !('gmail' in baselines);
+    const prevGmail = firstGmail ? {} : (baselines.gmail?.seen || {});
+    const seen = { ...prevGmail };
+    for (const raw of gmail.rows || []) {
+      const key = gmailRowKey(raw);
+      const rawCandidate = replyCandidate(raw, { bulkPatterns: cfg.bulkSenderPatterns || [], hintPattern: cfg.replyHintPattern });
+      const isNew = !firstGmail && !seen[key];
+      if (!seen[key]) seen[key] = { firstSeen: iso, email: raw.email, subject: raw.subject, date: raw.date };
+      gRows.push({
+        ...raw, key, isNew,
+        candidate: rawCandidate.candidate,
+        reason: rawCandidate.reason,
+        handled: handledMap[key]?.note || null,
+      });
+    }
+    gRows.sort((a, b) => Number(b.candidate) - Number(a.candidate) || Number(b.isNew) - Number(a.isNew));
+    nextBaselines.gmail = { checkedAt: iso, seen: pruneSeen(seen) };
+    gmailOut = { ok: true, rows: gRows };
+  }
+
+  // ---- Watchlist (third-party high-star repositories) ----
+  const firstWatch = !('watch' in baselines);
+  const prevWatch = firstWatch ? {} : (baselines.watch?.seen || {});
+  const watchSeen = {};
+  const watchOut = [];
+  let watchOk = 0;
+  for (const w of watchlist || []) {
+    const repo = w.repo;
+    if (w.error || !w.info) {
+      outErrors.push(`watchlist ${repo}: ${w.error || 'no data'}`);
+      if (prevWatch[repo]) watchSeen[repo] = prevWatch[repo];
+      watchOut.push({ repo, why: w.why || '', error: w.error || 'no data', changed: false, recentIssues: [] });
+      continue;
+    }
+    watchOk++;
+    const info = w.info;
+    const recentIssues = (w.recent || []).map(normalizeRepoIssue);
+    const cur = {
+      pushedAt: info.pushed_at || '',
+      stars: info.stargazers_count ?? 0,
+      openIssues: info.open_issues_count ?? 0,
+      archived: !!info.archived,
+      issueSig: recentIssues.map((i) => `${i.number}@${i.updatedAt}`).join(','),
+      checkedAt: iso,
+    };
+    const prev = prevWatch[repo];
+    const reasons = [];
+    if (!firstWatch) {
+      if (!prev) reasons.push('新加入 watchlist');
+      else {
+        if (prev.pushedAt !== cur.pushedAt) reasons.push('有新 push');
+        if (prev.issueSig !== cur.issueSig) reasons.push('issue/PR 有新活动');
+        if (!!prev.archived !== cur.archived) reasons.push(cur.archived ? '仓库已归档' : '仓库取消归档');
+        const dIssues = cur.openIssues - (prev.openIssues ?? cur.openIssues);
+        if (dIssues !== 0) reasons.push(`open issues ${dIssues > 0 ? '+' : ''}${dIssues}`);
+        const dStars = cur.stars - (prev.stars ?? cur.stars);
+        if (Math.abs(dStars) >= STAR_DELTA_ALERT) reasons.push(`stars ${dStars > 0 ? '+' : ''}${dStars}`);
+      }
+    }
+    const changed = reasons.length > 0;
+    watchSeen[repo] = cur;
+    watchOut.push({
+      repo, why: w.why || '',
+      stars: cur.stars, openIssues: cur.openIssues, pushedAt: cur.pushedAt, archived: cur.archived,
+      changed, reason: reasons.join('；'),
+      recentIssues: (firstWatch || changed) ? recentIssues : [],
+    });
+  }
+  if (!firstWatch || watchOk > 0) nextBaselines.watch = { checkedAt: iso, seen: watchSeen };
+
+  const gmailNew = gRows.filter((r) => r.isNew).length;
+  const counts = {
+    notifications: notifItems.length,
+    notificationsNew: notifItems.filter((n) => n.isNew).length,
+    ownOpen: ownShown.length,
+    ownOpenNew: ownItems.filter((n) => n.isNew).length,
+    mentions: mentionItems.length,
+    mentionsNew: mentionItems.filter((n) => n.isNew).length,
+    gmailRows: gRows.length,
+    gmailNew,
+    gmailCandidates: gRows.filter((r) => r.candidate).length,
+    watchTotal: (watchlist || []).length,
+    watchChanged: watchOut.filter((w) => w.changed).length,
+    discovered: (discovery.found || []).length,
+    discoveryRan: !!discovery.ran,
+  };
+  const data = {
+    date: dateOnlyShanghai(now),
+    generatedAt: iso,
+    baseline: baselineRun,
+    notifications: notifItems,
+    ownOpen: ownShown,
+    mentions: mentionItems,
+    gmail: gmailOut,
+    watchlist: watchOut,
+    discovery: { ran: !!discovery.ran, found: discovery.found || [] },
+    errors: outErrors,
+  };
+  return { data, nextBaselines, counts, baseline: baselineRun, gmailRows: gRows };
+}
+
+// ---------------- collection (network) ----------------
+
+export function searchRepoQuery({ query, minStars = 0, pushedSince = null, limit = 25 }) {
+  const args = ['search', 'repos'];
+  const q = String(query || '').trim();
+  if (!q) throw new Error('empty discovery query');
+  if (/^--[a-z-]+=/.test(q)) args.push(q); else args.push(q);
+  const quals = [];
+  if (minStars > 0) quals.push(`stars:>=${minStars}`);
+  if (pushedSince) quals.push(`pushed:>=${pushedSince}`);
+  if (quals.length) args.push(quals.join(' '));
+  args.push('--limit', String(limit), '--json', 'fullName,stargazersCount,updatedAt,pushedAt,openIssuesCount,url,isArchived,isFork,description');
+  return github.ghJson(args);
+}
+
+export async function discoverRepositories({ cfg, state, now = new Date(), log = () => {} }) {
+  const days = cfg.discoveryPushedWithinDays || 120;
+  const pushedSince = new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10);
+  const seen = { ...(state.discovery?.seen || {}) };
+  const watched = new Set(loadWatchlist().map((w) => w.repo.toLowerCase()));
+  const ownerLower = String(cfg.owner || '').toLowerCase();
+  const dedup = new Map();
+  const errors = [];
+  for (const entry of cfg.discoveryQueries || []) {
+    const q = typeof entry === 'string' ? { query: entry, minStars: 0 } : entry;
+    try {
+      const list = searchRepoQuery({ query: q.query, minStars: q.minStars || 0, pushedSince: q.pushedSince === null ? null : pushedSince, limit: q.limit || cfg.discoveryLimitPerQuery || 50 });
+      for (const r of list || []) {
+        if (!r?.fullName) continue;
+        if (r.isArchived || r.isFork) continue;
+        const lower = r.fullName.toLowerCase();
+        if (lower.split('/')[0] === ownerLower) continue;
+        if (watched.has(lower)) continue;
+        if (seen[lower]) continue;
+        // Topic/keyword search is noisy; keep only repos that name DeepSeek/DSH themselves.
+        if (!isRelevantRepo(r)) continue;
+        if (dedup.has(lower)) continue;
+        dedup.set(lower, {
+          fullName: r.fullName, stargazersCount: r.stargazersCount || 0, updatedAt: r.updatedAt || '',
+          pushedAt: r.pushedAt || '', openIssuesCount: r.openIssuesCount ?? 0, url: r.url || `https://github.com/${r.fullName}`, description: r.description || ''
+        });
+      }
+    } catch (e) {
+      errors.push(`discovery 「${q.query}」: ${e.message}`);
+    }
+  }
+  const all = [...dedup.values()].sort((a, b) => b.stargazersCount - a.stargazersCount);
+  const found = all.slice(0, cfg.maxDiscovered || 12);
+  for (const f of found) seen[f.fullName.toLowerCase()] = now.toISOString();
+  log(`discovery: ${all.length} unseen candidates, ${found.length} kept`);
+  const nextDiscovery = { at: now.toISOString(), nextCheckAt: new Date(now.getTime() + (cfg.discoveryEveryDays || 7) * 86400000).toISOString(), seen: pruneSeen(seen, 3000), lastFound: found };
+  return { discovery: { ran: true, found }, nextDiscovery, errors };
+}
+
+export function discoveryDue(state, cfg, now = new Date()) {
+  if (!state.discovery) return true;
+  const days = cfg.discoveryEveryDays || 7;
+  const last = Date.parse(state.discovery.at || 0);
+  if (!Number.isFinite(last)) return true;
+  return now.getTime() - last >= days * 86400000;
+}
+
+export async function collect(opts = {}) {
+  const now = opts.now || new Date();
+  const cfg = opts.config || loadConfig();
+  const watchDefs = opts.watchlist || loadWatchlist();
+  const state = opts.state || loadState();
+  const log = opts.log || (() => {});
+  const errors = [];
+  let notifications = []; let ownOpen = []; let mentions = [];
+  if (!opts.skipGithub) {
+    try { notifications = github.getNotifications() || []; } catch (e) { errors.push(`GitHub notifications: ${e.message}`); }
+    try { ownOpen = github.getOwnOpen(cfg.owner, Math.max(cfg.maxOwnItems || 25, 40)) || []; } catch (e) { errors.push(`GitHub own issues: ${e.message}`); }
+    try { mentions = github.getMentions(cfg.owner, 40) || []; } catch (e) { errors.push(`GitHub mentions: ${e.message}`); }
+  }
+
+  let gmail = { ok: false, rows: [], error: 'skipped' };
+  if (!opts.skipGmail) {
+    try {
+      log('gmail: scanning inbox via WebBridge…');
+      const rows = await gmailLib.scanGmail({ maxRows: cfg.maxGmailRows || 50 });
+      gmail = { ok: true, rows };
+      log(`gmail: ${rows.length} rows`);
+    } catch (e) {
+      gmail = { ok: false, rows: [], error: e.message };
+      log(`gmail: failed — ${e.message}`);
+    }
+  }
+
+  const watchlist = [];
+  if (!opts.skipWatchlist) {
+    for (const w of watchDefs) {
+      if (w.disabled) continue;
+      try {
+        const info = github.getRepo(w.repo);
+        const recent = github.getRepoIssues(w.repo, 4) || [];
+        watchlist.push({ repo: w.repo, why: w.why || '', info, recent });
+      } catch (e) {
+        watchlist.push({ repo: w.repo, why: w.why || '', error: e.message });
+      }
+    }
+  }
+
+  // Discovery runs before classify so fresh candidates appear in the same report.
+  let discovery = { ran: false, found: [] };
+  let nextDiscovery = state.discovery || null;
+  if (!opts.skipDiscovery && (opts.forceDiscovery || discoveryDue(state, cfg, now))) {
+    try {
+      const d = await discoverRepositories({ cfg, state, now, log });
+      discovery = d.discovery; nextDiscovery = d.nextDiscovery; errors.push(...d.errors);
+    } catch (e) { errors.push(`discovery: ${e.message}`); }
+  }
+
+  const res = classify({ cfg, state, now, notifications, ownOpen, mentions, gmail, watchlist, discovery, errors });
+  const data = res.data;
+  data.generatedAt = now.toISOString();
+
+  mkdirSync(PATHS.reportsDir, { recursive: true });
+  mkdirSync(PATHS.stateDir, { recursive: true });
+  const reportPath = path.join(PATHS.reportsDir, `${data.date}.md`);
+  writeFileSync(reportPath, renderReport(data) + '\n', 'utf8');
+
+  state.baselines = res.nextBaselines;
+  state.discovery = nextDiscovery;
+  if (gmail.ok) {
+    state.lastGmail = { at: now.toISOString(), rows: res.gmailRows.map((r) => ({ key: r.key, email: r.email, name: r.name, subject: r.subject, date: r.date, snippet: r.snippet, threadId: r.threadId })) };
+  }
+  state.initializedAt = state.initializedAt || now.toISOString();
+  state.lastRunAt = now.toISOString();
+  state.history = state.history || [];
+  state.history.push({ date: data.date, runAt: now.toISOString(), baseline: res.baseline, counts: res.counts, report: `reports/${data.date}.md` });
+  if (state.history.length > 400) state.history = state.history.slice(-400);
+  saveState(state);
+  return { data, state, reportPath, counts: res.counts, baseline: res.baseline };
+}
+
+// ---------------- handled markers / actions log ----------------
+
+function appendActionLog(date, text) {
+  mkdirSync(PATHS.reportsDir, { recursive: true });
+  const p = path.join(PATHS.reportsDir, `${date}.actions.md`);
+  if (!existsSync(p)) writeFileSync(p, `# 社区维护动作日志 · ${date}\n\n`, 'utf8');
+  // fs.appendFileSync via dynamic import to keep top imports tidy
+  return p;
+}
+
+export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(new Date()), state } = {}) {
+  const k = String(key || '').trim();
+  if (!k) throw new Error('mark 需要 key（见报告的 `gh:…` / `gm:…` 反引号项）');
+  const st = state || loadState();
+  const memo = truncate(note || 'done', 400);
+  st.handled = st.handled || {};
+  st.handled[k] = { note: memo, at: nowIso() };
+  if (state) return st.handled[k]; // in-memory only (tests)
+  saveState(st);
+  const logPath = appendActionLog(date, '');
+  appendFileSync(logPath, `- ${localTimeShanghai(new Date())} \`${k}\` — ${memo}\n`, 'utf8');
+  return { ...st.handled[k], logPath, action: 'marked' };
+}
+
+export function unmarkHandled(key) {
+  const st = loadState();
+  const k = String(key || '').trim();
+  if (st.handled && st.handled[k]) { delete st.handled[k]; saveState(st); return { action: 'unmarked', key: k }; }
+  return { action: 'not-found', key: k };
+}
+
+export function statusSummary(state = loadState()) {
+  const last = state.history?.[state.history.length - 1] || null;
+  return {
+    initializedAt: state.initializedAt,
+    lastRunAt: state.lastRunAt,
+    lastRun: last,
+    handledCount: Object.keys(state.handled || {}).length,
+    discovery: state.discovery ? { at: state.discovery.at, nextCheckAt: state.discovery.nextCheckAt, seen: Object.keys(state.discovery.seen || {}).length } : null,
+    gmailCachedRows: state.lastGmail?.rows?.length || 0,
+    report: last ? path.join(PATHS.root, last.report) : null,
+  };
+}
+
+export async function gmailRead(key, { state = loadState(), outFile } = {}) {
+  const k = String(key || '').trim();
+  const row = (state.lastGmail?.rows || []).find((r) => r.key === k);
+  if (!row) {
+    const keys = (state.lastGmail?.rows || []).slice(0, 12).map((r) => `${r.key} ${r.name || r.email} — ${truncate(r.subject, 40)}`);
+    throw new Error(`找不到 ${k}。上次 collect 缓存的邮件有 ${state.lastGmail?.rows?.length || 0} 封；先看报告里的 gm: key。` + (keys.length ? `\n最近若干：\n${keys.join('\n')}` : ''));
+  }
+  const dest = outFile || path.join(PATHS.draftsDir, 'gmail', `${dateOnlyShanghai()}_${k.replace(/[^a-z0-9]/gi, '')}.txt`);
+  const r = await gmailLib.readGmailRow(row, { outFile: dest, maxChars: 12000 });
+  return { ...r, key: k, outFile: dest };
+}
+
+// ---------------- CLI ----------------
+
+function printHelp() {
+  console.log([
+    'dsh-community-steward — 每日开源社区值守工具',
+    '',
+    '用法：',
+    '  node steward.mjs collect [--force-discovery] [--no-gmail] [--title 备注]  采集并生成 reports/<date>.md',
+    '  node steward.mjs mark <key> "<一句话结果>"                              标记已处理并记入 reports/<date>.actions.md',
+    '  node steward.mjs unmark <key>                                            取消已处理标记',
+    '  node steward.mjs gmail-read <gm:key>                                     用真实浏览器打开该会话并取正文/链接',
+    '  node steward.mjs status [--json]                                         查看上次采集与已处理计数',
+    '  node steward.mjs discover                                                立即刷新一次生态发现',
+  ].join('\n'));
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0] || 'help';
+  const rest = argv.slice(1);
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') { printHelp(); return; }
+  if (cmd === 'collect') {
+    const forceDiscovery = rest.includes('--force-discovery');
+    const skipGmail = rest.includes('--no-gmail');
+    const skipDiscovery = rest.includes('--no-discovery');
+    const ti = rest.indexOf('--title');
+    const title = ti >= 0 ? rest[ti + 1] : null;
+    const r = await collect({ forceDiscovery, skipGmail, skipDiscovery, log: (m) => console.log(`[steward] ${m}`) });
+    if (title) {
+      const p = r.reportPath;
+      const cur = readFileSync(p, 'utf8');
+      if (!cur.includes('值班备注')) writeFileSync(p, cur.replace('\n\n## 概览', `\n> 值班备注：${String(title).replace(/[\r\n]+/g, ' ').slice(0, 200)}\n\n## 概览`), 'utf8');
+    }
+    console.log(`[steward] report written: ${r.reportPath}`);
+    console.log(`[steward] ${JSON.stringify({ baseline: r.baseline, ...r.counts })}`);
+    console.log('');
+    console.log(readFileSync(r.reportPath, 'utf8').trimEnd());
+    return;
+  }
+  if (cmd === 'mark') {
+    const [key, ...noteParts] = rest;
+    const r = await markHandled(key, noteParts.join(' ') || 'done');
+    console.log(`[steward] marked ${key}: ${r.note} (log: ${r.logPath})`);
+    return;
+  }
+  if (cmd === 'unmark') { console.log(`[steward] ${JSON.stringify(unmarkHandled(rest[0]))}`); return; }
+  if (cmd === 'gmail-read') {
+    const r = await gmailRead(rest[0]);
+    console.log(`[steward] opened: ${r.url || '(url unknown)'}`);
+    console.log(`[steward] body saved: ${r.outFile}`);
+    console.log('');
+    console.log(r.text);
+    return;
+  }
+  if (cmd === 'status') {
+    const s = statusSummary();
+    console.log(rest.includes('--json') ? JSON.stringify(s, null, 2) : JSON.stringify(s, null, 2));
+    return;
+  }
+  if (cmd === 'discover') {
+    const now = new Date(); const cfg = loadConfig(); const state = loadState();
+    const d = await discoverRepositories({ cfg, state, now, log: (m) => console.log(`[steward] ${m}`) });
+    state.discovery = d.nextDiscovery;
+    // Keep discovery timestamp/history without touching other baselines.
+    saveState(state);
+    console.log(JSON.stringify(d.discovery.found, null, 2));
+    for (const e of d.errors) console.error(`[steward] ${e}`);
+    return;
+  }
+  console.error(`未知命令：${cmd}\n`); printHelp(); process.exitCode = 2;
+}
+
+const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) {
+  main().catch((e) => { console.error(`[steward] ERROR: ${e.message}`); process.exitCode = 1; });
+}

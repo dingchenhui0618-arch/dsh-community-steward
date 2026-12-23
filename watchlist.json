@@ -1,0 +1,74 @@
+[
+  {
+    "repo": "deepseek-ai/deepseek-harness",
+    "why": "DSH 上游宿主"
+  },
+  {
+    "repo": "awesome-dsh-plugin/awesome-dsh-plugin",
+    "why": "社区插件市场"
+  },
+  {
+    "repo": "dsh-market/dsh-market",
+    "why": "插件市场实现"
+  },
+  {
+    "repo": "anywhere-labs/dsh-desktop",
+    "why": "第三方 DSH 桌面端（高星）"
+  },
+  {
+    "repo": "dataelement/dsh-desktop",
+    "why": "第三方 DSH 桌面端"
+  },
+  {
+    "repo": "dsh-tauri/deepseek-harness-desktop",
+    "why": "Tauri 桌面端"
+  },
+  {
+    "repo": "ccch1mneyyy/dsh-Go",
+    "why": "手机端 Agent 入口"
+  },
+  {
+    "repo": "0xsline/awesome-deepseek-harness",
+    "why": "生态导航"
+  },
+  {
+    "repo": "imsai-sh/awesome-deepseek-harness-plugins",
+    "why": "插件目录"
+  },
+  {
+    "repo": "walkinglabs/awesome-deepseek-harness-plugins",
+    "why": "插件目录"
+  },
+  {
+    "repo": "Yu-tao-Li/dsh-computer-use-win",
+    "why": "高星电脑操控插件"
+  },
+  {
+    "repo": "liangmianya/dsh-synapse",
+    "why": "高星工作区插件"
+  },
+  {
+    "repo": "Small-tailqwq/dsh-deep-whale",
+    "why": "高星皮肤插件"
+  },
+  {
+    "repo": "kingcharleslzy-ai/dsh-purge",
+    "why": "社区维护版插件"
+  },
+  {
+    "repo": "alchaincyf/deepseek-harness-orange-book",
+    "why": "社区书籍/文档"
+  },
+  {
+    "repo": "deepseek-ai/awesome-deepseek-integration",
+    "why": "DeepSeek 集成生态"
+  },
+  {
+    "repo": "deepseek-ai/DeepSeek-V3",
+    "why": "DeepSeek 模型仓库"
+  },
+  {
+    "repo": "deepseek-ai/DeepSeek-R1",
+    "why": "DeepSeek 模型仓库"
+  }
+]

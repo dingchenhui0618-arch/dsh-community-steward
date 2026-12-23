@@ -1,0 +1,177 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { classify, markHandled, freshState } from '../steward.mjs';
+import { renderReport } from '../lib/report.mjs';
+import { gmailRowKey } from '../lib/util.mjs';
+import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
+import { notificationHtmlUrl } from '../lib/github.mjs';
+
+const cfg = { owner: 'octo-owner', maxOwnItems: 25, bulkSenderPatterns: [], replyHintPattern: 'deepseek|plugin|harness|合作' };
+const now = new Date('2026-12-23T01:10:00Z');
+
+function notif(over = {}) {
+  return {
+    id: 101, unread: true, reason: 'mention', updated_at: '2026-12-23T01:00:00Z',
+    subject: { title: 'DeepSeek plugin question', type: 'Issue', url: 'https://api.github.com/repos/other/dsh-awesome/issues/5' },
+    repository: { full_name: 'other/dsh-awesome', html_url: 'https://github.com/other/dsh-awesome' },
+    ...over,
+  };
+}
+function issue(over = {}) {
+  return {
+    number: 1, title: 'Feature suggestion', url: 'https://github.com/octo-owner/dsh-thing/issues/1',
+    isPullRequest: false, commentsCount: 0, updatedAt: '2026-12-20T00:00:00Z',
+    repository: { nameWithOwner: 'octo-owner/dsh-thing' }, ...over,
+  };
+}
+function gRow(over = {}) {
+  return {
+    index: 0, threadId: 'thread-f:1', msgId: 'msg-f:1', email: 'alice@example.org', name: 'Alice',
+    subject: 'Cooperation on DeepSeek plugin', snippet: 'Hi, can we cooperate on a plugin?',
+    date: 'Wed, Dec 23, 2026, 1:10 PM', unread: true, ...over,
+  };
+}
+const bulkRow = gRow({ email: 'notifications@github.com', name: 'GitHub', subject: '[dsh] DeepSeek plugin issue', date: 'Wed, Dec 23, 2026, 1:05 PM' });
+function watch(over = {}) {
+  const info = { stargazers_count: 1200, open_issues_count: 12, pushed_at: '2026-12-23T00:00:00Z', archived: false, ...(over.info || {}) };
+  const recent = over.recent || [{ number: 5, title: 'DeepSeek plugin question', html_url: 'https://github.com/other/dsh-awesome/issues/5', comments: 2, updated_at: '2026-12-23T00:00:00Z' }];
+  return { repo: 'other/dsh-awesome', why: '高星生态', info, recent };
+}
+const mention = issue({ number: 9, title: 'Need maintainers for DeepSeek plugin', url: 'https://github.com/third/other-plugin/issues/9', repository: { nameWithOwner: 'third/other-plugin' } });
+
+test('first run records a baseline without flagging existing items as new', () => {
+  const state = freshState();
+  const first = classify({
+    cfg, state, now,
+    notifications: [notif()], ownOpen: [issue()], mentions: [mention, issue()],
+    gmail: { ok: true, rows: [gRow(), bulkRow] }, watchlist: [watch()],
+  });
+  assert.equal(first.baseline, true);
+  assert.equal(first.data.baseline, true);
+  assert.equal(first.data.notifications.length, 1);
+  assert.equal(first.data.notifications[0].isNew, false);
+  assert.equal(first.data.ownOpen[0].isNew, false);
+  // own-repo item from the mentions search is excluded from cross-repo mentions
+  assert.equal(first.data.mentions.length, 1);
+  assert.equal(first.data.mentions[0].repo, 'third/other-plugin');
+  assert.equal(first.data.mentions[0].isNew, false);
+  assert.equal(first.data.gmail.rows.length, 2);
+  const human = first.data.gmail.rows.find((r) => r.email === 'alice@example.org');
+  assert.equal(human.isNew, false);
+  assert.equal(human.candidate, true);
+  assert.match(human.reason, /^keyword:/);
+  const bulk = first.data.gmail.rows.find((r) => r.email === 'notifications@github.com');
+  assert.equal(bulk.candidate, false);
+  assert.equal(bulk.reason, 'bulk-notification');
+  assert.equal(first.data.watchlist[0].changed, false);
+  assert.equal(first.data.watchlist[0].recentIssues.length, 1);
+  assert.ok(first.nextBaselines.notifications.seen['gh:notif:101']);
+  assert.ok(first.nextBaselines.ownOpen.seen['gh:own:octo-owner/dsh-thing#1']);
+  assert.ok(first.nextBaselines.mentions.seen['gh:mention:third/other-plugin#9']);
+  assert.ok(first.nextBaselines.gmail.seen[gmailRowKey(gRow())]);
+  assert.ok(first.nextBaselines.watch.seen['other/dsh-awesome']);
+  assert.equal(first.counts.gmailNew, 0);
+});
+
+test('second run flags only changed items and new mail', () => {
+  const state = freshState();
+  const first = classify({ cfg, state, now, notifications: [notif()], ownOpen: [issue()], mentions: [mention], gmail: { ok: true, rows: [gRow(), bulkRow] }, watchlist: [watch()] });
+  const base = { ...state, baselines: first.nextBaselines };
+  const bob = gRow({ email: 'bob@example.org', name: 'Bob', subject: 'DeepSeek plugin integration', snippet: 'Could you help maintain?', date: 'Thu, Dec 24, 2026, 9:00 AM' });
+  const second = classify({
+    cfg, state: base, now: new Date('2026-12-24T01:10:00Z'),
+    notifications: [notif({ updated_at: '2026-12-24T00:30:00Z' })],
+    ownOpen: [issue({ commentsCount: 1, updatedAt: '2026-12-24T00:20:00Z' })],
+    mentions: [issue({ ...mention, updatedAt: '2026-12-24T00:10:00Z', commentsCount: 3 })],
+    gmail: { ok: true, rows: [gRow(), bulkRow, bob] },
+    watchlist: [watch({ info: { pushed_at: '2026-12-24T00:00:00Z', stargazers_count: 1230 }, recent: [{ number: 5, title: 'DeepSeek plugin question', html_url: 'https://github.com/other/dsh-awesome/issues/5', comments: 4, updated_at: '2026-12-24T00:00:00Z' }] })],
+  });
+  assert.equal(second.baseline, false);
+  assert.equal(second.data.notifications[0].isNew, true);
+  assert.equal(second.data.ownOpen[0].isNew, true);
+  assert.equal(second.data.mentions[0].isNew, true);
+  const rows = second.data.gmail.rows;
+  assert.equal(rows.find((r) => r.email === 'alice@example.org').isNew, false);
+  const newBob = rows.find((r) => r.email === 'bob@example.org');
+  assert.equal(newBob.isNew, true);
+  assert.equal(newBob.candidate, true);
+  assert.equal(second.counts.gmailNew, 1);
+  const w = second.data.watchlist[0];
+  assert.equal(w.changed, true);
+  assert.match(w.reason, /有新 push/);
+  assert.match(w.reason, /issue\/PR 有新活动/);
+  assert.match(w.reason, /stars \+30/);
+  assert.equal(w.reason.includes('open issues'), false);
+  assert.equal(w.recentIssues.length, 1);
+});
+
+test('handled markers are echoed in the report and can be recorded in memory', async () => {
+  const state = freshState();
+  state.handled = { 'gh:notif:101': { note: '回复了维护建议', at: '2026-12-23T02:00:00Z' } };
+  const out = classify({ cfg, state, now, notifications: [notif({ unread: false })], ownOpen: [], mentions: [], gmail: { ok: true, rows: [] }, watchlist: [] });
+  assert.equal(out.data.notifications.length, 1);
+  assert.equal(out.data.notifications[0].isNew, false);
+  assert.equal(out.data.notifications[0].handled, '回复了维护建议');
+  const tmp = freshState();
+  const marked = await markHandled('gm:abc123', 'drafted reply', { state: tmp });
+  assert.equal(marked.note, 'drafted reply');
+  assert.equal(tmp.handled['gm:abc123'].note, 'drafted reply');
+  assert.equal(out.nextBaselines.notifications.seen['gh:notif:101'], '2026-12-23T01:00:00Z');
+});
+
+test('gmail failure does not corrupt baselines and first successful scan becomes the mail baseline', () => {
+  const state = freshState();
+  const fail = classify({ cfg, state, now, notifications: [], ownOpen: [], mentions: [], gmail: { ok: false, error: 'no extension connected' }, watchlist: [] });
+  assert.equal(fail.data.gmail.ok, false);
+  assert.equal(fail.data.gmail.error, 'no extension connected');
+  assert.ok(fail.data.errors.some((e) => e.includes('no extension connected')));
+  assert.equal('gmail' in fail.nextBaselines, false);
+  const base = { ...state, baselines: fail.nextBaselines };
+  const ok = classify({ cfg, state: base, now, notifications: [notif()], ownOpen: [], mentions: [], gmail: { ok: true, rows: [gRow()] }, watchlist: [] });
+  assert.equal(ok.baseline, false);
+  assert.equal(ok.data.gmail.rows[0].isNew, false);
+  assert.ok(ok.nextBaselines.gmail.seen[gmailRowKey(gRow())]);
+  // a later failure keeps the existing gmail baseline
+  const base2 = { ...state, baselines: ok.nextBaselines };
+  const fail2 = classify({ cfg, state: base2, now, notifications: [], ownOpen: [], mentions: [], gmail: { ok: false, error: 'bridge down' }, watchlist: [] });
+  assert.deepEqual(fail2.nextBaselines.gmail, ok.nextBaselines.gmail);
+});
+
+test('notification URLs point to the repo for CheckSuite and to the issue API path otherwise', () => {
+  assert.equal(notificationHtmlUrl({ subject: { type: 'CheckSuite' }, repository: { full_name: 'o/r' } }), 'https://github.com/o/r/actions');
+  assert.equal(notificationHtmlUrl(notif()), 'https://github.com/other/dsh-awesome/issues/5');
+});
+
+test('rendered report contains all sections, keys and handled annotations', () => {
+  const state = freshState();
+  const first = classify({ cfg, state, now, notifications: [notif()], ownOpen: [issue()], mentions: [mention], gmail: { ok: true, rows: [gRow(), bulkRow] }, watchlist: [watch()], discovery: { ran: true, found: [{ fullName: 'new/dsh-kit', stargazersCount: 777, updatedAt: '2026-12-22T00:00:00Z', description: 'A DSH kit' }] } });
+  const md = renderReport(first.data);
+  for (const h of ['## 概览', '## 1. GitHub 通知', '## 2. 自有仓库开放 issue / PR', '## 3. 跨仓库涉及我', '## 4. Gmail 收件箱', '## 5. 第三方高星 watchlist 动态', '## 6. 生态发现', '## 7. 值班 agent 待办']) assert.ok(md.includes(h), `missing heading ${h}`);
+  assert.ok(md.includes('`gh:notif:101`'));
+  assert.ok(md.includes('`gh:own:octo-owner/dsh-thing#1`'));
+  assert.ok(md.includes('`gh:mention:third/other-plugin#9`'));
+  assert.ok(md.includes('Alice'));
+  assert.ok(md.includes('new/dsh-kit'));
+  assert.ok(md.includes('首次基线运行'));
+  assert.ok(md.includes('other/dsh-awesome'));
+});
+
+test('automated mail and bulk senders never become reply candidates', () => {
+  const aliyun = { email: 'system@notice.aliyun.com', name: '阿里云计算', subject: '安全态势报告-2026 年 11 月', snippet: '社区开源生态观察，请勿直接回复' };
+  assert.deepEqual(replyCandidate(aliyun, {}), { candidate: false, reason: 'bulk-notification' });
+  const autoText = { email: 'desk@security.example', name: 'Security Desk', subject: '开源社区 plugin 报告', snippet: '本邮件由系统自动发出，请勿直接回复' };
+  assert.deepEqual(replyCandidate(autoText, {}), { candidate: false, reason: 'automated-content' });
+  const updates = { email: 'team@updates.typesafe.ai', name: 'TypeSafe', subject: 'DeepSeek plugin updates', snippet: 'new release' };
+  assert.deepEqual(replyCandidate(updates, {}), { candidate: false, reason: 'bulk-notification' });
+  const wake = { email: 'wake@pachat.ai', name: 'Pachat wake', subject: 'Pachat wake: new group message', snippet: 'DeepSeek Harness community' };
+  assert.deepEqual(replyCandidate(wake, {}), { candidate: false, reason: 'bulk-notification' });
+  const human = { email: 'alice@example.org', name: 'Alice', subject: 'Re: DeepSeek plugin idea', snippet: 'Would you like to collaborate on this?' };
+  assert.equal(replyCandidate(human, {}).candidate, true);
+});
+
+test('discovery relevance requires DeepSeek / DSH in repo name or description', () => {
+  assert.equal(isRelevantRepo({ fullName: 'someone/dsh-kit', description: 'A DSH toolkit' }), true);
+  assert.equal(isRelevantRepo({ fullName: 'someone/cool-tool', description: 'DeepSeek model plugin for editors' }), true);
+  assert.equal(isRelevantRepo({ fullName: 'morluto/rea', description: 'Reverse engineer anything, Reimagine everything.' }), false);
+  assert.equal(isRelevantRepo({ fullName: 'some/other', description: 'A generic AI plugin ecosystem' }), false);
+});

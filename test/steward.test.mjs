@@ -154,6 +154,10 @@ test('rendered report contains all sections, keys and handled annotations', () =
   assert.ok(md.includes('new/dsh-kit'));
   assert.ok(md.includes('首次基线运行'));
   assert.ok(md.includes('other/dsh-awesome'));
+  assert.ok(md.includes('watchlist 仅为上下文，不是待办'));
+  assert.ok(md.includes('每日对外动作上限 **2 条**'));
+  assert.ok(md.includes('STEWARD_NO_BRIDGE_START=1'));
+  assert.ok(md.includes('永不点击发送'));
 });
 
 test('automated mail and bulk senders never become reply candidates', () => {

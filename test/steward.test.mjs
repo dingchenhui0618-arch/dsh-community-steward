@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates, selectThirdPartyOpportunities, actionKindOf } from '../steward.mjs';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates, selectThirdPartyOpportunities, actionKindOf, normalizeRepoIssue } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
@@ -299,6 +299,11 @@ test('third-party opportunity queue ranks fresh unclaimed docs work and excludes
   assert.equal(picked[0].number, 14);
   assert.match(picked[0].signals.join(' '), /help wanted/);
   assert.deepEqual(picked[0].labels, ['documentation', 'help wanted']);
+  // classify() normalizes API rows first; the normalized PR flag must still exclude pull requests.
+  const normalized = watchlist.map((w) => ({ ...w, recent: (w.recent || []).map(normalizeRepoIssue) }));
+  const pickedNormalized = selectThirdPartyOpportunities({ cfg: q, watchlist: normalized, handledMap: { 'gh:community:other/dsh-awesome#11': { note: 'done' } }, now: nowAt });
+  assert.equal(pickedNormalized.some((o) => o.repo === 'other/dsh-awesome' && o.number === 13), false);
+  assert.ok(pickedNormalized.some((o) => o.key === 'gh:community:other/dsh-awesome#14'));
   // Already handled opportunities are removed immediately; a live classification fires only once.
   const first = classify({ cfg: q, state: freshState(), now: nowAt, notifications: [], ownOpen: [], mentions: [], gmail: { ok: true, rows: [] }, watchlist: watchlist.slice(0, 1) });
   assert.ok(first.counts.thirdPartyOpportunities > 0);

@@ -196,7 +196,7 @@ export function selectThirdPartyOpportunities({ cfg = {}, watchlist = [], handle
     if (w.info.archived) continue;
     const stars = w.info.stargazers_count ?? 0;
     for (const raw of w.recent || []) {
-      if (!raw || raw.pull_request || raw.state === 'closed') continue;
+      if (!raw || raw.pull_request || raw.isPullRequest || raw.state === 'closed') continue;
       const number = Number(raw.number);
       if (!Number.isInteger(number) || number <= 0) continue;
       const key = `gh:community:${repo}#${number}`;

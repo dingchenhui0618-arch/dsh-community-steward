@@ -160,11 +160,12 @@ export const STATE_LOCK_FILE = path.join(PATHS.stateDir, 'state.lock');
 export async function withStateLock(fn, { timeoutMs = 6 * 60_000, staleMs = 15 * 60_000, lockFile = STATE_LOCK_FILE } = {}) {
   mkdirSync(path.dirname(lockFile), { recursive: true });
   const started = Date.now();
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let fd = null;
   while (true) {
     try {
       fd = openSync(lockFile, 'wx');
-      writeFileSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
+      writeFileSync(fd, `${token} ${new Date().toISOString()}\n`);
       break;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
@@ -180,7 +181,11 @@ export async function withStateLock(fn, { timeoutMs = 6 * 60_000, staleMs = 15 *
     return await fn();
   } finally {
     try { if (fd !== null) closeSync(fd); } catch {}
-    try { rmSync(lockFile, { force: true }); } catch {}
+    // Only the current holder may release the lock (a stale takeover may have replaced it).
+    try {
+      const holder = readFileSync(lockFile, 'utf8').trim().split(/\s+/)[0];
+      if (holder === token) rmSync(lockFile, { force: true });
+    } catch {}
   }
 }
 

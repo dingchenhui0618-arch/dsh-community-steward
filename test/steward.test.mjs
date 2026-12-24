@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates, selectThirdPartyOpportunities, actionKindOf, normalizeRepoIssue, withStateLock, isThirdPartyRelevant, resolveCommunityWeeklyLimit, resolveThirdPartyPerRepoWeeklyLimit, weekDatesShanghai } from '../steward.mjs';
@@ -402,4 +402,8 @@ test('state lock serializes concurrent runs and is released after failure', asyn
   assert.equal(existsSync(lockFile), false);
   await assert.rejects(withStateLock(async () => { throw new Error('boom'); }, { lockFile }), /boom/);
   assert.equal(existsSync(lockFile), false);
+  // A stale-takeover token must not be deleted by the old holder's cleanup.
+  await withStateLock(async () => { writeFileSync(lockFile, 'new-holder-token\n'); }, { lockFile });
+  assert.equal(readFileSync(lockFile, 'utf8'), 'new-holder-token\n');
+  rmSync(lockFile, { force: true });
 });

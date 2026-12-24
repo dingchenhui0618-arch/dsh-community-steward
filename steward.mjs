@@ -44,17 +44,43 @@ export function resolveDailyActionLimit(value = DEFAULT_DAILY_EXTERNAL_ACTIONS) 
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_DAILY_EXTERNAL_ACTIONS;
 }
 
+/** Community maintenance actions get a reserved portion of the same daily budget. */
+export function resolveThirdPartyReserve(value = 0, limit = DEFAULT_DAILY_EXTERNAL_ACTIONS) {
+  const cap = resolveDailyActionLimit(limit);
+  const n = Number(value);
+  return Math.min(cap, Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
+}
+
+// own/mention = replies to people already talking to us; community = proactive work on someone else's repo.
+export const ACTION_KEY_PATTERN = /^gh:(own|mention|community):([^#\s]+)#(\d+)$/i;
+
+export function actionKindOf(key) {
+  const m = ACTION_KEY_PATTERN.exec(String(key || '').trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
 /** Normalize issue/PR keys to one thread id so multiple keys for the same thread collide. */
 export function threadIdOf(key) {
   const k = String(key || '').trim();
-  const m = /^gh:(?:own|mention):([^#\s]+)#(\d+)$/i.exec(k);
+  const m = /^gh:(?:own|mention|community):([^#\s]+)#(\d+)$/i.exec(k);
   return m ? `gh:thread:${m[1].toLowerCase()}#${m[2]}` : k.toLowerCase();
 }
 
-export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), limit = DEFAULT_DAILY_EXTERNAL_ACTIONS } = {}) {
+export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), limit = DEFAULT_DAILY_EXTERNAL_ACTIONS, reserveThirdParty = 0 } = {}) {
   const cap = resolveDailyActionLimit(limit);
+  const reserve = resolveThirdPartyReserve(reserveThirdParty, cap);
   const entries = Array.isArray(state?.actions?.[date]) ? state.actions[date] : [];
-  return { date, used: entries.length, limit: cap, remaining: Math.max(0, cap - entries.length) };
+  const byKind = { own: 0, mention: 0, community: 0 };
+  for (const entry of entries) {
+    const kind = actionKindOf(entry?.key);
+    if (kind) byKind[kind]++;
+  }
+  const reserveUnspent = Math.max(0, reserve - byKind.community);
+  const ownResponseCap = Math.max(0, cap - reserveUnspent);
+  return {
+    date, used: entries.length, limit: cap, remaining: Math.max(0, cap - entries.length),
+    byKind, reserveThirdParty: reserve, reserveUnspent, ownResponseUsed: byKind.own + byKind.mention, ownResponseCap,
+  };
 }
 
 function pruneActions(actions, keepDays = 30) {
@@ -135,7 +161,10 @@ export function normalizeRepoIssue(item) {
     isPullRequest: !!item.pull_request,
     comments: item.comments ?? 0,
     updatedAt: item.updated_at || '',
+    createdAt: item.created_at || '',
     state: item.state || 'open',
+    labels: (item.labels || []).map((l) => typeof l === 'string' ? l : l?.name).filter(Boolean),
+    assignees: (item.assignees || []).map((a) => a?.login).filter(Boolean),
   };
 }
 
@@ -144,6 +173,70 @@ function pruneSeen(seen, limit = 1200) {
   if (entries.length <= limit) return seen;
   entries.sort((a, b) => String(a[1]?.firstSeen || a[1] || '').localeCompare(String(b[1]?.firstSeen || b[1] || '')));
   return Object.fromEntries(entries.slice(entries.length - limit));
+}
+
+/**
+ * Rank fresh, unclaimed maintenance opportunities in OTHER people's watched repositories.
+ * This is a triage queue, not an instruction to comment: the duty agent still reads the
+ * thread, contributing guide and code and confirms the issue before taking any action.
+ */
+export function selectThirdPartyOpportunities({ cfg = {}, watchlist = [], handledMap = {}, now = new Date() } = {}) {
+  const max = Math.max(0, Number(cfg.maxThirdPartyOpportunities ?? 8) || 0);
+  if (!max) return [];
+  const nowMs = (now instanceof Date ? now : new Date(now)).getTime();
+  const ageDays = Math.max(1, Number(cfg.thirdPartyMaxUpdatedAgeDays) || 14);
+  const maxComments = Math.max(0, Number(cfg.thirdPartyMaxComments ?? 3));
+  const perRepo = Math.max(1, Number(cfg.thirdPartyPerRepo) || 2);
+  const ownerLower = String(cfg.owner || '').toLowerCase();
+  const candidates = [];
+  for (const w of watchlist || []) {
+    if (!w?.repo || !w.info || w.error) continue;
+    const repo = String(w.repo);
+    if (repo.split('/')[0].toLowerCase() === ownerLower) continue;
+    if (w.info.archived) continue;
+    const stars = w.info.stargazers_count ?? 0;
+    for (const raw of w.recent || []) {
+      if (!raw || raw.pull_request || raw.state === 'closed') continue;
+      const number = Number(raw.number);
+      if (!Number.isInteger(number) || number <= 0) continue;
+      const key = `gh:community:${repo}#${number}`;
+      if (handledMap[key]) continue;
+      const updatedAt = raw.updated_at || raw.updatedAt || '';
+      const updatedMs = Date.parse(updatedAt);
+      if (!Number.isFinite(updatedMs) || nowMs - updatedMs > ageDays * 86400000 || updatedMs - nowMs > 86400000) continue;
+      const comments = Number(raw.comments || 0);
+      if (comments > maxComments) continue;
+      if (Array.isArray(raw.assignees) && raw.assignees.length > 0) continue;
+      const labels = (raw.labels || []).map((l) => typeof l === 'string' ? l : l?.name).filter(Boolean);
+      const lowerLabels = labels.map((l) => l.toLowerCase());
+      if (lowerLabels.some((l) => /^(wontfix|duplicate|invalid|dependencies|blocked)$/.test(l.trim()))) continue;
+      let score = 0;
+      const signals = [];
+      if (lowerLabels.some((l) => l.includes('good first issue'))) { score += 6; signals.push('good first issue'); }
+      if (lowerLabels.some((l) => l.includes('help wanted'))) { score += 5; signals.push('help wanted'); }
+      if (lowerLabels.some((l) => /\b(docs?|documentation)\b|文档/.test(l))) { score += 4; signals.push('文档标签'); }
+      if (lowerLabels.some((l) => /^bug\b/.test(l))) { score += 2; signals.push('bug 标签'); }
+      const title = String(raw.title || '');
+      if (/archiv|deprecated|outdated|stale|broken link|typo|documentation|docs?|文档|归档|过时|失效|拼写/i.test(title)) { score += 4; signals.push('维护线索'); }
+      else if (/bug|error|crash|fail|regression|修复|报错|异常|崩溃|兼容/i.test(title)) { score += 2; signals.push('缺陷线索'); }
+      if (comments === 0) { score += 3; signals.push('0 评论'); }
+      else if (comments === 1) score += 1;
+      const age = (nowMs - updatedMs) / 86400000;
+      if (age <= 3) score += 2; else if (age <= 7) score += 1;
+      candidates.push({ key, repo, number, title, url: raw.html_url || raw.url || `https://github.com/${repo}/issues/${number}`, comments, updatedAt, createdAt: raw.created_at || raw.createdAt || '', labels, assignees: [], stars, score, signals });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score || Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.stars - a.stars || a.repo.localeCompare(b.repo) || a.number - b.number);
+  const picked = [];
+  const perRepoCount = new Map();
+  for (const it of candidates) {
+    if (picked.length >= max) break;
+    const n = perRepoCount.get(it.repo) || 0;
+    if (n >= perRepo) continue;
+    picked.push(it);
+    perRepoCount.set(it.repo, n + 1);
+  }
+  return picked;
 }
 
 /**
@@ -301,6 +394,15 @@ export function classify(input = {}) {
   }
   if (!firstWatch || watchOk > 0) nextBaselines.watch = { checkedAt: iso, seen: watchSeen };
 
+  // Queue real maintenance work on OTHER people's repositories, not only our own inbox.
+  // `watchOut` intentionally keeps recentIssues only when changed for report size; use the raw snapshot.
+  const thirdPartyOpportunities = selectThirdPartyOpportunities({
+    cfg,
+    watchlist: (watchlist || []).filter((w) => w && w.info && !w.error).map((w) => ({ ...w, recent: (w.recent || []).map(normalizeRepoIssue) })),
+    handledMap,
+    now,
+  });
+
   const gmailNew = gRows.filter((r) => r.isNew).length;
   const counts = {
     notifications: notifItems.length,
@@ -318,8 +420,12 @@ export function classify(input = {}) {
     watchActuallyChanged: watchOut.filter((w) => w.changed && !w.newToWatch).length,
     discovered: (discovery.found || []).length,
     discoveryRan: !!discovery.ran,
+    thirdPartyOpportunities: thirdPartyOpportunities.length,
   };
-  const actionsToday = actionUsage(state, { date: dateOnlyShanghai(now), limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay) });
+  const actionsToday = actionUsage(state, {
+    date: dateOnlyShanghai(now), limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay),
+    reserveThirdParty: cfg.thirdPartyReservePerDay,
+  });
   const data = {
     date: dateOnlyShanghai(now),
     generatedAt: iso,
@@ -329,6 +435,7 @@ export function classify(input = {}) {
     mentions: mentionItems,
     gmail: gmailOut,
     watchlist: watchOut,
+    thirdPartyOpportunities,
     discovery: { ran: !!discovery.ran, found: discovery.found || [] },
     actionsToday,
     errors: outErrors,
@@ -484,11 +591,13 @@ export async function collect(opts = {}) {
 
   const watchlist = [];
   if (!opts.skipWatchlist) {
+    const scanLimit = Math.max(4, Number(cfg.thirdPartyIssueScanLimit) || 12);
     for (const w of watchDefs) {
       if (w.disabled) continue;
       try {
         const info = github.getRepo(w.repo);
-        const recent = github.getRepoIssues(w.repo, 4) || [];
+        // Read a little further than the visible highlights to find unassigned maintenance work.
+        const recent = github.getRepoIssues(w.repo, scanLimit) || [];
         watchlist.push({ repo: w.repo, why: w.why || '', info, recent });
       } catch (e) {
         watchlist.push({ repo: w.repo, why: w.why || '', error: e.message });
@@ -557,28 +666,34 @@ export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(
     if (!isExternal && /^gh:/i.test(k)) {
       throw new Error('gh: key 不能标记为 --non-external；只有 gm: 草稿、gh:notif:* 通知登记或非 gh 记录可不计入对外动作，对外动作请用对应 issue/PR 的 gh:own:* 或 gh:mention:* key');
     }
-    if (isExternal && !/^gh:(?:own|mention):[^#\s]+#\d+$/i.test(k)) {
-      throw new Error('对外动作只接受 gh:own:<owner>/<repo>#<n> 或 gh:mention:<owner>/<repo>#<n> 的 issue/PR key');
+    if (isExternal && !ACTION_KEY_PATTERN.test(k)) {
+      throw new Error('对外动作只接受 gh:own:<owner>/<repo>#<n>、gh:mention:<owner>/<repo>#<n> 或 gh:community:<owner>/<repo>#<n> 的 issue/PR key');
     }
   }
-  const configuredLimit = (() => {
-    try { return loadConfig().maxExternalActionsPerDay; }
-    catch { return undefined; }
+  const cfg = (() => {
+    try { return loadConfig(); }
+    catch { return {}; }
   })();
-  const limit = resolveDailyActionLimit(limitOpt !== undefined ? limitOpt : configuredLimit);
+  const limit = resolveDailyActionLimit(limitOpt !== undefined ? limitOpt : cfg.maxExternalActionsPerDay);
+  const reserveThirdParty = cfg.thirdPartyReservePerDay;
   const threadId = threadIdOf(k);
   if (isExternal) {
     const dayEntries = Array.isArray(st.actions[date]) ? st.actions[date] : [];
     const dup = dayEntries.find((e) => e.threadId === threadId);
     if (dup) throw new Error(`同一线程今天已执行过对外动作（${dup.key}）；不重复处理`);
-    if (dayEntries.length >= limit) throw new Error(`今日对外动作已达上限（${dayEntries.length}/${limit}）；其余只观察或报告，明天再做`);
+    const usage = actionUsage(st, { date, limit, reserveThirdParty });
+    if (usage.used >= limit) throw new Error(`今日对外动作已达上限（${usage.used}/${limit}）；其余只观察或报告，明天再做`);
+    if (actionKindOf(k) !== 'community' && usage.used >= usage.ownResponseCap) {
+      if (usage.reserveThirdParty > 0 && usage.used < limit) throw new Error(`今天剩余的 ${limit - usage.used} 个对外动作名额预留给第三方社区维护（reserve=${usage.reserveThirdParty}/日）；请先处理 §6 的第三方维护机会，不要用自有仓库回复占满额度`);
+      throw new Error(`今日回复自有仓库/明确 @ 的动作已达上限（${usage.ownResponseUsed}/${usage.ownResponseCap}，总上限 ${limit}，含第三方预留 ${usage.reserveThirdParty}）；其余只观察或报告`);
+    }
   }
   st.handled[k] = { note: memo, at: nowIso() };
   if (isExternal) {
     st.actions[date] = [...(Array.isArray(st.actions[date]) ? st.actions[date] : []), { key: k, threadId, at: nowIso(), note: memo }];
     st.actions = pruneActions(st.actions);
   }
-  const usage = actionUsage(st, { date, limit });
+  const usage = actionUsage(st, { date, limit, reserveThirdParty });
   if (state) return { ...st.handled[k], action: 'marked', external: isExternal, usage }; // in-memory only (tests)
   saveState(st);
   const logPath = appendActionLog(date, '');
@@ -606,15 +721,13 @@ export function unmarkHandled(key, { state } = {}) {
 
 export function statusSummary(state = loadState()) {
   const last = state.history?.[state.history.length - 1] || null;
+  const cfg = (() => { try { return loadConfig(); } catch { return {}; } })();
   return {
     initializedAt: state.initializedAt,
     lastRunAt: state.lastRunAt,
     lastRun: last,
     handledCount: Object.keys(state.handled || {}).length,
-    actionsToday: actionUsage(state, { limit: resolveDailyActionLimit((() => {
-      try { return loadConfig().maxExternalActionsPerDay; }
-      catch { return undefined; }
-    })()) }),
+    actionsToday: actionUsage(state, { limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay), reserveThirdParty: cfg.thirdPartyReservePerDay }),
     discovery: state.discovery ? { at: state.discovery.at, nextCheckAt: state.discovery.nextCheckAt, seen: Object.keys(state.discovery.seen || {}).length } : null,
     gmailCachedRows: state.lastGmail?.rows?.length || 0,
     report: last ? path.join(PATHS.root, last.report) : null,
@@ -641,7 +754,7 @@ function printHelp() {
     '',
     '用法：',
     '  node steward.mjs collect [--force-discovery] [--no-gmail] [--title 备注]  采集并生成 reports/<date>.md',
-    '  node steward.mjs mark <key> "<一句话结果>" [--non-external]             对外动作仅 gh:own/mention（≤上限、同线程 1 次；上限 0 禁用）；--non-external 仅限非 gh',
+    '  node steward.mjs mark <key> "<一句话结果>" [--non-external]             对外动作 gh:own/mention/community（≤日上限、同线程 1 次；第三方预留名额）；--non-external 仅限非 gh',
     '  node steward.mjs unmark <key>                                            取消已处理标记并释放当日动作账本',
     '  node steward.mjs gmail-read <gm:key>                                     用真实浏览器打开该会话并取正文/链接',
     '  node steward.mjs status [--json]                                         查看上次采集与已处理计数',
@@ -677,7 +790,7 @@ async function main() {
     const nonExternal = noteParts.includes('--non-external');
     const note = noteParts.filter((x) => x !== '--non-external').join(' ') || 'done';
     const r = await markHandled(key, note, { external: nonExternal ? false : undefined });
-    if (r.external) console.log(`[steward] marked ${key}: ${r.note} (今日对外动作 ${r.usage.used}/${r.usage.limit}，剩余 ${r.usage.remaining}; log: ${r.logPath})`);
+    if (r.external) console.log(`[steward] marked ${key}: ${r.note} (今日对外动作 ${r.usage.used}/${r.usage.limit}，剩余 ${r.usage.remaining}；第三方 ${r.usage.byKind.community}、预留尚欠 ${r.usage.reserveUnspent}；log: ${r.logPath})`);
     else console.log(`[steward] marked ${key}: ${r.note} (非对外动作记录，不计入每日上限; log: ${r.logPath})`);
     return;
   }

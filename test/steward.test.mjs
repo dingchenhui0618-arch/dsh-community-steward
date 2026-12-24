@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates } from '../steward.mjs';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates, selectThirdPartyOpportunities, actionKindOf } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
 import { notificationHtmlUrl } from '../lib/github.mjs';
 
-const cfg = { owner: 'octo-owner', maxOwnItems: 25, bulkSenderPatterns: [], replyHintPattern: 'deepseek|plugin|harness|合作' };
+const cfg = { owner: 'octo-owner', maxOwnItems: 25, maxExternalActionsPerDay: 3, thirdPartyReservePerDay: 1, bulkSenderPatterns: [], replyHintPattern: 'deepseek|plugin|harness|合作' };
 const now = new Date('2026-12-23T01:10:00Z');
 
 function notif(over = {}) {
@@ -146,10 +146,11 @@ test('rendered report contains all sections, keys and handled annotations', () =
   const state = freshState();
   const first = classify({ cfg, state, now, notifications: [notif()], ownOpen: [issue()], mentions: [mention], gmail: { ok: true, rows: [gRow(), bulkRow] }, watchlist: [watch()], discovery: { ran: true, found: [{ fullName: 'new/dsh-kit', stargazersCount: 777, updatedAt: '2026-12-22T00:00:00Z', description: 'A DSH kit' }] } });
   const md = renderReport(first.data);
-  for (const h of ['## 概览', '## 1. GitHub 通知', '## 2. 自有仓库开放 issue / PR', '## 3. 跨仓库涉及我', '## 4. Gmail 收件箱', '## 5. 第三方高星 watchlist 动态', '## 6. 生态发现', '## 7. 值班 agent 待办']) assert.ok(md.includes(h), `missing heading ${h}`);
+  for (const h of ['## 概览', '## 1. GitHub 通知', '## 2. 自有仓库开放 issue / PR', '## 3. 跨仓库涉及我', '## 4. Gmail 收件箱', '## 5. 第三方高星 watchlist 动态', '## 6. 第三方项目维护机会', '## 7. 生态发现', '## 8. 值班 agent 待办']) assert.ok(md.includes(h), `missing heading ${h}`);
   assert.ok(md.includes('`gh:notif:101`'));
   assert.ok(md.includes('`gh:own:octo-owner/dsh-thing#1`'));
   assert.ok(md.includes('`gh:mention:third/other-plugin#9`'));
+  assert.ok(md.includes('`gh:community:other/dsh-awesome#5`'));
   assert.ok(md.includes('Alice'));
   assert.ok(md.includes('new/dsh-kit'));
   assert.ok(md.includes('首次基线运行'));
@@ -157,8 +158,9 @@ test('rendered report contains all sections, keys and handled annotations', () =
   assert.ok(md.includes('watchlist 实际变化'));
   assert.ok(md.includes('watchlist 新加入监测'));
   assert.ok(md.includes('【通用 DeepSeek】'));
-  assert.ok(md.includes('watchlist 仅为上下文，不是待办'));
-  assert.ok(md.includes('每日对外动作上限 **2 条**'));
+  assert.ok(md.includes('先处理 §6 的第三方项目维护机会'));
+  assert.ok(md.includes('每日对外动作总上限 **3 条**'));
+  assert.ok(md.includes('第三方预留 1/日'));
   assert.ok(md.includes('STEWARD_NO_BRIDGE_START=1'));
   assert.ok(md.includes('永不点击发送'));
 });
@@ -211,20 +213,35 @@ test('daily external action ledger caps duplicates and accepts non-external reco
   const date = '2026-12-23';
   const a = await markHandled('gh:own:alice/repo#1', 'commented', { state, date });
   assert.equal(a.external, true);
-  assert.deepEqual(a.usage, { date, used: 1, limit: 2, remaining: 1 });
+  assert.equal(a.usage.limit, 3);
+  assert.equal(a.usage.used, 1);
+  assert.deepEqual(a.usage.byKind, { own: 1, mention: 0, community: 0 });
+  assert.equal(a.usage.reserveThirdParty, 1);
+  assert.equal(a.usage.reserveUnspent, 1);
+  assert.equal(a.usage.ownResponseCap, 2);
   await assert.rejects(markHandled('gh:mention:alice/repo#1', 'duplicate thread', { state, date }), /同一线程/);
   const nonExternal = await markHandled('gm:record1', 'observed only', { state, date, external: false });
   assert.equal(nonExternal.external, false);
-  assert.equal(actionUsage(state, { date, limit: 2 }).used, 1);
+  assert.equal(actionUsage(state, { date, limit: 3, reserveThirdParty: 1 }).used, 1);
   await markHandled('gh:own:alice/repo#3', 'opened fix PR', { state, date });
+  // Two own-repo replies exhaust the own-response cap but not the third-party reserved seat.
+  await assert.rejects(markHandled('gh:own:alice/repo#4', 'should reserve a seat', { state, date }), /预留/);
   await assert.rejects(markHandled('gh:own:alice/repo#4', 'observed gh only', { state, date, external: false }), /不能标记为 --non-external/);
   await assert.rejects(markHandled('gh:notif:123', 'notification handled', { state, date }), /--non-external/);
   const notif = await markHandled('gh:notif:123', 'CI notification observed', { state, date, external: false });
   assert.equal(notif.external, false);
-  assert.equal(actionUsage(state, { date, limit: 2 }).used, 2);
-  await assert.rejects(markHandled('gh:own:alice/repo#4', 'third action', { state, date }), /已达上限/);
+  assert.equal(actionUsage(state, { date, limit: 3, reserveThirdParty: 1 }).used, 2);
+  const c = await markHandled('gh:community:other/dsh-awesome#77', 'opened docs fix PR', { state, date });
+  assert.equal(c.external, true);
+  assert.equal(c.usage.used, 3);
+  assert.equal(c.usage.byKind.community, 1);
+  assert.equal(c.usage.reserveUnspent, 0);
+  assert.equal(c.usage.ownResponseCap, 3);
+  await assert.rejects(markHandled('gh:own:alice/repo#4', 'fourth action', { state, date }), /已达上限/);
   assert.equal(threadIdOf('gh:own:alice/repo#1'), threadIdOf('gh:mention:alice/repo#1'));
-  assert.equal(actionUsage(state, { date, limit: 2 }).remaining, 0);
+  assert.equal(threadIdOf('gh:community:alice/repo#1'), threadIdOf('gh:own:alice/repo#1'));
+  assert.equal(actionKindOf('gh:community:other/dsh-awesome#77'), 'community');
+  assert.equal(actionUsage(state, { date, limit: 3, reserveThirdParty: 1 }).remaining, 0);
 });
 
 test('daily action limit respects explicit 0 as disabled and unmark releases the ledger', async () => {
@@ -246,6 +263,48 @@ test('daily action limit respects explicit 0 as disabled and unmark releases the
   assert.equal(released.released, 1);
   assert.equal(actionUsage(state, { date, limit: 2 }).used, 0);
   assert.equal(statusSummary(freshState()).actionsToday.limit, resolveDailyActionLimit(loadConfig().maxExternalActionsPerDay));
+  assert.equal(statusSummary(freshState()).actionsToday.reserveThirdParty, loadConfig().thirdPartyReservePerDay);
+});
+
+test('third-party opportunity queue ranks fresh unclaimed docs work and excludes ineligible issues', () => {
+  const nowAt = new Date('2026-12-24T01:10:00Z');
+  const mk = (number, over = {}) => ({
+    number, title: 'Docs typo', html_url: `https://github.com/other/dsh-awesome/issues/${number}`, comments: 0,
+    updated_at: '2026-12-23T00:00:00Z', created_at: '2026-12-20T00:00:00Z', labels: [], assignees: [], ...over,
+  });
+  const recent = [
+    mk(11, { title: 'Docs archived guide cleanup' }),
+    mk(12, { title: 'Docs cleanup assigned', assignees: [{ login: 'maintainer' }] }),
+    mk(13, { title: 'Docs cleanup PR', pull_request: { url: 'https://api.github.com/x' } }),
+    mk(14, { title: 'Docs cleanup: outdated integration guide', comments: 2, labels: [{ name: 'documentation' }, { name: 'help wanted' }] }),
+    mk(15, { title: 'Docs cleanup old', updated_at: '2026-11-01T00:00:00Z' }),
+    mk(16, { title: 'Docs cleanup chatty', comments: 9 }),
+    mk(17, { title: 'Bug: error in parser', comments: 1, labels: [{ name: 'bug' }] }),
+    mk(18, { title: 'Docs broken link extra' }),
+  ];
+  const q = { owner: 'octo-owner', maxThirdPartyOpportunities: 8, thirdPartyMaxUpdatedAgeDays: 14, thirdPartyMaxComments: 3, thirdPartyPerRepo: 2 };
+  const watchlist = [
+    { repo: 'other/dsh-awesome', info: { stargazers_count: 1200, archived: false }, recent },
+    { repo: 'octo-owner/our-repo', info: { stargazers_count: 5, archived: false }, recent: [mk(99)] },
+    { repo: 'other/archived', info: { stargazers_count: 5, archived: true }, recent: [mk(1)] },
+    { repo: 'second/plugin', info: { stargazers_count: 50, archived: false }, recent: [mk(7, { title: 'Welcome plugin docs', labels: [{ name: 'good first issue' }] })] },
+  ];
+  const picked = selectThirdPartyOpportunities({ cfg: q, watchlist, handledMap: { 'gh:community:other/dsh-awesome#11': { note: 'done' } }, now: nowAt });
+  assert.ok(picked.length > 0 && picked.length <= 8);
+  assert.ok(picked.every((o) => o.repo !== 'octo-owner/our-repo' && o.repo !== 'other/archived'));
+  assert.equal(picked.some((o) => [11, 12, 13, 15, 16].includes(o.number) && o.repo === 'other/dsh-awesome'), false);
+  assert.ok(picked.some((o) => o.key === 'gh:community:other/dsh-awesome#14'));
+  assert.ok(picked.some((o) => o.key === 'gh:community:second/plugin#7'));
+  assert.ok(picked.filter((o) => o.repo === 'other/dsh-awesome').length <= 2, 'per-repo cap');
+  assert.equal(picked[0].number, 14);
+  assert.match(picked[0].signals.join(' '), /help wanted/);
+  assert.deepEqual(picked[0].labels, ['documentation', 'help wanted']);
+  // Already handled opportunities are removed immediately; a live classification fires only once.
+  const first = classify({ cfg: q, state: freshState(), now: nowAt, notifications: [], ownOpen: [], mentions: [], gmail: { ok: true, rows: [] }, watchlist: watchlist.slice(0, 1) });
+  assert.ok(first.counts.thirdPartyOpportunities > 0);
+  const handledState = { ...freshState(), handled: { 'gh:community:other/dsh-awesome#14': { note: 'opened PR' } } };
+  const second = classify({ cfg: q, state: handledState, now: nowAt, notifications: [], ownOpen: [], mentions: [], gmail: { ok: true, rows: [] }, watchlist: watchlist.slice(0, 1) });
+  assert.equal(second.data.thirdPartyOpportunities.some((o) => o.number === 14), false);
 });
 
 test('discovery search uses explicit stars sort and buckets DSH queries separately', () => {

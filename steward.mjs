@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, openSync, closeSync, statSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -44,6 +44,35 @@ export function resolveDailyActionLimit(value = DEFAULT_DAILY_EXTERNAL_ACTIONS) 
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_DAILY_EXTERNAL_ACTIONS;
 }
 
+export const DEFAULT_COMMUNITY_ACTIONS_PER_WEEK = 3;
+export const DEFAULT_THIRD_PARTY_PER_REPO_PER_WEEK = 1;
+
+export function resolveCommunityWeeklyLimit(value = DEFAULT_COMMUNITY_ACTIONS_PER_WEEK) {
+  if (value === undefined || value === null || value === '') return DEFAULT_COMMUNITY_ACTIONS_PER_WEEK;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_COMMUNITY_ACTIONS_PER_WEEK;
+}
+
+export function resolveThirdPartyPerRepoWeeklyLimit(value = DEFAULT_THIRD_PARTY_PER_REPO_PER_WEEK) {
+  if (value === undefined || value === null || value === '') return DEFAULT_THIRD_PARTY_PER_REPO_PER_WEEK;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_THIRD_PARTY_PER_REPO_PER_WEEK;
+}
+
+/** Monday..Sunday Shanghai-date keys for the week containing date (YYYY-MM-DD). */
+export function weekDatesShanghai(date = dateOnlyShanghai(new Date())) {
+  const [y, m, d] = String(date).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const offset = (dt.getUTCDay() + 6) % 7;
+  const monday = dt.getTime() - offset * 86400000;
+  return Array.from({ length: 7 }, (_, i) => new Date(monday + i * 86400000).toISOString().slice(0, 10));
+}
+
+export function actionRepoOf(key) {
+  const m = /^gh:(?:own|mention|community):([^#\s]+)#\d+$/i.exec(String(key || '').trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
 /** Community maintenance actions get a reserved portion of the same daily budget. */
 export function resolveThirdPartyReserve(value = 0, limit = DEFAULT_DAILY_EXTERNAL_ACTIONS) {
   const cap = resolveDailyActionLimit(limit);
@@ -66,7 +95,7 @@ export function threadIdOf(key) {
   return m ? `gh:thread:${m[1].toLowerCase()}#${m[2]}` : k.toLowerCase();
 }
 
-export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), limit = DEFAULT_DAILY_EXTERNAL_ACTIONS, reserveThirdParty = 0 } = {}) {
+export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), limit = DEFAULT_DAILY_EXTERNAL_ACTIONS, reserveThirdParty = 0, maxCommunityActionsPerWeek, thirdPartyPerRepoPerWeek } = {}) {
   const cap = resolveDailyActionLimit(limit);
   const reserve = resolveThirdPartyReserve(reserveThirdParty, cap);
   const entries = Array.isArray(state?.actions?.[date]) ? state.actions[date] : [];
@@ -75,11 +104,27 @@ export function actionUsage(state = {}, { date = dateOnlyShanghai(new Date()), l
     const kind = actionKindOf(entry?.key);
     if (kind) byKind[kind]++;
   }
+  const week = weekDatesShanghai(date);
+  const repoWeek = {};
+  let communityWeekUsed = 0;
+  for (const day of week) {
+    for (const entry of (Array.isArray(state?.actions?.[day]) ? state.actions[day] : [])) {
+      if (actionKindOf(entry?.key) !== 'community') continue;
+      communityWeekUsed++;
+      const repo = actionRepoOf(entry.key);
+      if (repo) repoWeek[repo] = (repoWeek[repo] || 0) + 1;
+    }
+  }
+  const communityWeekLimit = resolveCommunityWeeklyLimit(maxCommunityActionsPerWeek);
+  const perRepoWeekLimit = resolveThirdPartyPerRepoWeeklyLimit(thirdPartyPerRepoPerWeek);
   const reserveUnspent = Math.max(0, reserve - byKind.community);
   const ownResponseCap = Math.max(0, cap - reserveUnspent);
   return {
     date, used: entries.length, limit: cap, remaining: Math.max(0, cap - entries.length),
     byKind, reserveThirdParty: reserve, reserveUnspent, ownResponseUsed: byKind.own + byKind.mention, ownResponseCap,
+    weekStart: week[0], weekEnd: week[6], communityWeekUsed, communityWeekLimit,
+    communityWeekRemaining: Math.max(0, communityWeekLimit - communityWeekUsed),
+    communityRepoWeekUsed: repoWeek, thirdPartyPerRepoWeekLimit: perRepoWeekLimit,
   };
 }
 
@@ -107,6 +152,36 @@ export function saveState(state) {
   writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
   // rename replaces atomically on the same volume (works on Windows too)
   renameSync(tmp, PATHS.stateFile);
+}
+
+export const STATE_LOCK_FILE = path.join(PATHS.stateDir, 'state.lock');
+
+/** Serialize read-modify-write state operations across concurrent patrol rounds. */
+export async function withStateLock(fn, { timeoutMs = 6 * 60_000, staleMs = 15 * 60_000, lockFile = STATE_LOCK_FILE } = {}) {
+  mkdirSync(path.dirname(lockFile), { recursive: true });
+  const started = Date.now();
+  let fd = null;
+  while (true) {
+    try {
+      fd = openSync(lockFile, 'wx');
+      writeFileSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try {
+        const st = statSync(lockFile);
+        if (Date.now() - st.mtimeMs > staleMs) { rmSync(lockFile, { force: true }); continue; }
+      } catch {}
+      if (Date.now() - started > timeoutMs) throw new Error(`state 锁等待超时（${lockFile}）；请确认没有另一轮采集长时间占用`);
+      await new Promise((r) => setTimeout(r, 100 + Math.floor(Math.random() * 150)));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { if (fd !== null) closeSync(fd); } catch {}
+    try { rmSync(lockFile, { force: true }); } catch {}
+  }
 }
 
 
@@ -180,6 +255,32 @@ function pruneSeen(seen, limit = 1200) {
  * This is a triage queue, not an instruction to comment: the duty agent still reads the
  * thread, contributing guide and code and confirms the issue before taking any action.
  */
+export function normalizeThirdPartySuppressed(value) {
+  const out = {};
+  const add = (key, reason) => {
+    const raw = String(key || '').trim();
+    if (!raw) return;
+    const k = (/^gh:community:/i.test(raw) ? raw : `gh:community:${raw}`).toLowerCase();
+    if (k) out[k] = String(reason || '已抑制（不重复处理）').trim();
+  };
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') add(item, '已抑制（不重复处理）');
+      else if (item?.key) add(item.key, item.reason);
+    }
+  } else if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) add(k, typeof v === 'string' ? v : v?.reason);
+  }
+  return out;
+}
+
+/** Keep third-party queue on DeepSeek / DSH directly related repositories and issues. */
+export function isThirdPartyRelevant(repo, title = '') {
+  const r = String(repo || '').toLowerCase();
+  if (/deepseek|(^|[^a-z0-9])dsh([^a-z0-9]|$)|dsh[-_]|harness/.test(r)) return true;
+  return /deepseek|(^|[^a-z0-9])dsh([^a-z0-9]|$)|harness|深度求索|plugin|插件/i.test(String(title || ''));
+}
+
 export function selectThirdPartyOpportunities({ cfg = {}, watchlist = [], handledMap = {}, now = new Date() } = {}) {
   const max = Math.max(0, Number(cfg.maxThirdPartyOpportunities ?? 8) || 0);
   if (!max) return [];
@@ -188,6 +289,7 @@ export function selectThirdPartyOpportunities({ cfg = {}, watchlist = [], handle
   const maxComments = Math.max(0, Number(cfg.thirdPartyMaxComments ?? 3));
   const perRepo = Math.max(1, Number(cfg.thirdPartyPerRepo) || 2);
   const ownerLower = String(cfg.owner || '').toLowerCase();
+  const suppressed = normalizeThirdPartySuppressed(cfg.thirdPartySuppressed);
   const candidates = [];
   for (const w of watchlist || []) {
     if (!w?.repo || !w.info || w.error) continue;
@@ -200,7 +302,10 @@ export function selectThirdPartyOpportunities({ cfg = {}, watchlist = [], handle
       const number = Number(raw.number);
       if (!Number.isInteger(number) || number <= 0) continue;
       const key = `gh:community:${repo}#${number}`;
+      if (suppressed[key.toLowerCase()]) continue;
       if (handledMap[key]) continue;
+      const title = String(raw.title || '');
+      if (!isThirdPartyRelevant(repo, title)) continue;
       const updatedAt = raw.updated_at || raw.updatedAt || '';
       const updatedMs = Date.parse(updatedAt);
       if (!Number.isFinite(updatedMs) || nowMs - updatedMs > ageDays * 86400000 || updatedMs - nowMs > 86400000) continue;
@@ -216,7 +321,6 @@ export function selectThirdPartyOpportunities({ cfg = {}, watchlist = [], handle
       if (lowerLabels.some((l) => l.includes('help wanted'))) { score += 5; signals.push('help wanted'); }
       if (lowerLabels.some((l) => /\b(docs?|documentation)\b|文档/.test(l))) { score += 4; signals.push('文档标签'); }
       if (lowerLabels.some((l) => /^bug\b/.test(l))) { score += 2; signals.push('bug 标签'); }
-      const title = String(raw.title || '');
       if (/archiv|deprecated|outdated|stale|broken link|typo|documentation|docs?|文档|归档|过时|失效|拼写/i.test(title)) { score += 4; signals.push('维护线索'); }
       else if (/bug|error|crash|fail|regression|修复|报错|异常|崩溃|兼容/i.test(title)) { score += 2; signals.push('缺陷线索'); }
       if (comments === 0) { score += 3; signals.push('0 评论'); }
@@ -425,6 +529,8 @@ export function classify(input = {}) {
   const actionsToday = actionUsage(state, {
     date: dateOnlyShanghai(now), limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay),
     reserveThirdParty: cfg.thirdPartyReservePerDay,
+    maxCommunityActionsPerWeek: cfg.maxCommunityActionsPerWeek,
+    thirdPartyPerRepoPerWeek: cfg.thirdPartyPerRepoPerWeek,
   });
   const data = {
     date: dateOnlyShanghai(now),
@@ -436,6 +542,7 @@ export function classify(input = {}) {
     gmail: gmailOut,
     watchlist: watchOut,
     thirdPartyOpportunities,
+    thirdPartySuppressed: Object.entries(normalizeThirdPartySuppressed(cfg.thirdPartySuppressed)).map(([key, reason]) => ({ key, reason })),
     discovery: { ran: !!discovery.ran, found: discovery.found || [] },
     actionsToday,
     errors: outErrors,
@@ -676,14 +783,25 @@ export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(
   })();
   const limit = resolveDailyActionLimit(limitOpt !== undefined ? limitOpt : cfg.maxExternalActionsPerDay);
   const reserveThirdParty = cfg.thirdPartyReservePerDay;
+  const communityWeekLimit = resolveCommunityWeeklyLimit(cfg.maxCommunityActionsPerWeek);
+  const perRepoWeekLimit = resolveThirdPartyPerRepoWeeklyLimit(cfg.thirdPartyPerRepoPerWeek);
   const threadId = threadIdOf(k);
   if (isExternal) {
     const dayEntries = Array.isArray(st.actions[date]) ? st.actions[date] : [];
     const dup = dayEntries.find((e) => e.threadId === threadId);
     if (dup) throw new Error(`同一线程今天已执行过对外动作（${dup.key}）；不重复处理`);
-    const usage = actionUsage(st, { date, limit, reserveThirdParty });
+    const usage = actionUsage(st, { date, limit, reserveThirdParty, maxCommunityActionsPerWeek: communityWeekLimit, thirdPartyPerRepoPerWeek: perRepoWeekLimit });
+    const kind = actionKindOf(k);
+    if (kind === 'community') {
+      if (communityWeekLimit <= 0) throw new Error('第三方社区主动维护已禁用（maxCommunityActionsPerWeek=0）');
+      if (usage.communityWeekUsed >= communityWeekLimit) throw new Error(`本周第三方社区维护已达上限（${usage.communityWeekUsed}/${communityWeekLimit}，${usage.weekStart}~${usage.weekEnd}）；其余只观察或报告，下周再做`);
+      const repo = actionRepoOf(k);
+      const repoUsed = usage.communityRepoWeekUsed[repo] || 0;
+      if (perRepoWeekLimit <= 0) throw new Error('第三方社区单仓维护已禁用（thirdPartyPerRepoPerWeek=0）');
+      if (repoUsed >= perRepoWeekLimit) throw new Error(`同一第三方仓库本周已达维护上限（${repo} ${repoUsed}/${perRepoWeekLimit}，${usage.weekStart}~${usage.weekEnd}）；避免高频触达同一仓库`);
+    }
     if (usage.used >= limit) throw new Error(`今日对外动作已达上限（${usage.used}/${limit}）；其余只观察或报告，明天再做`);
-    if (actionKindOf(k) !== 'community' && usage.used >= usage.ownResponseCap) {
+    if (kind !== 'community' && usage.used >= usage.ownResponseCap) {
       if (usage.reserveThirdParty > 0 && usage.used < limit) throw new Error(`今天剩余的 ${limit - usage.used} 个对外动作名额预留给第三方社区维护（reserve=${usage.reserveThirdParty}/日）；请先处理 §6 的第三方维护机会，不要用自有仓库回复占满额度`);
       throw new Error(`今日回复自有仓库/明确 @ 的动作已达上限（${usage.ownResponseUsed}/${usage.ownResponseCap}，总上限 ${limit}，含第三方预留 ${usage.reserveThirdParty}）；其余只观察或报告`);
     }
@@ -693,7 +811,7 @@ export async function markHandled(key, note = 'done', { date = dateOnlyShanghai(
     st.actions[date] = [...(Array.isArray(st.actions[date]) ? st.actions[date] : []), { key: k, threadId, at: nowIso(), note: memo }];
     st.actions = pruneActions(st.actions);
   }
-  const usage = actionUsage(st, { date, limit, reserveThirdParty });
+  const usage = actionUsage(st, { date, limit, reserveThirdParty, maxCommunityActionsPerWeek: communityWeekLimit, thirdPartyPerRepoPerWeek: perRepoWeekLimit });
   if (state) return { ...st.handled[k], action: 'marked', external: isExternal, usage }; // in-memory only (tests)
   saveState(st);
   const logPath = appendActionLog(date, '');
@@ -727,7 +845,10 @@ export function statusSummary(state = loadState()) {
     lastRunAt: state.lastRunAt,
     lastRun: last,
     handledCount: Object.keys(state.handled || {}).length,
-    actionsToday: actionUsage(state, { limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay), reserveThirdParty: cfg.thirdPartyReservePerDay }),
+    actionsToday: actionUsage(state, {
+      limit: resolveDailyActionLimit(cfg.maxExternalActionsPerDay), reserveThirdParty: cfg.thirdPartyReservePerDay,
+      maxCommunityActionsPerWeek: cfg.maxCommunityActionsPerWeek, thirdPartyPerRepoPerWeek: cfg.thirdPartyPerRepoPerWeek,
+    }),
     discovery: state.discovery ? { at: state.discovery.at, nextCheckAt: state.discovery.nextCheckAt, seen: Object.keys(state.discovery.seen || {}).length } : null,
     gmailCachedRows: state.lastGmail?.rows?.length || 0,
     report: last ? path.join(PATHS.root, last.report) : null,
@@ -773,7 +894,7 @@ async function main() {
     const skipDiscovery = rest.includes('--no-discovery');
     const ti = rest.indexOf('--title');
     const title = ti >= 0 ? rest[ti + 1] : null;
-    const r = await collect({ forceDiscovery, skipGmail, skipDiscovery, log: (m) => console.log(`[steward] ${m}`) });
+    const r = await withStateLock(() => collect({ forceDiscovery, skipGmail, skipDiscovery, log: (m) => console.log(`[steward] ${m}`) }));
     if (title) {
       const p = r.reportPath;
       const cur = readFileSync(p, 'utf8');
@@ -789,12 +910,12 @@ async function main() {
     const [key, ...noteParts] = rest;
     const nonExternal = noteParts.includes('--non-external');
     const note = noteParts.filter((x) => x !== '--non-external').join(' ') || 'done';
-    const r = await markHandled(key, note, { external: nonExternal ? false : undefined });
-    if (r.external) console.log(`[steward] marked ${key}: ${r.note} (今日对外动作 ${r.usage.used}/${r.usage.limit}，剩余 ${r.usage.remaining}；第三方 ${r.usage.byKind.community}、预留尚欠 ${r.usage.reserveUnspent}；log: ${r.logPath})`);
+    const r = await withStateLock(() => markHandled(key, note, { external: nonExternal ? false : undefined }));
+    if (r.external) console.log(`[steward] marked ${key}: ${r.note} (今日对外动作 ${r.usage.used}/${r.usage.limit}，剩余 ${r.usage.remaining}；第三方 ${r.usage.byKind.community}、预留未用 ${r.usage.reserveUnspent}（仅为上限余量，非指标）；本周第三方 ${r.usage.communityWeekUsed}/${r.usage.communityWeekLimit}；log: ${r.logPath})`);
     else console.log(`[steward] marked ${key}: ${r.note} (非对外动作记录，不计入每日上限; log: ${r.logPath})`);
     return;
   }
-  if (cmd === 'unmark') { console.log(`[steward] ${JSON.stringify(unmarkHandled(rest[0]))}`); return; }
+  if (cmd === 'unmark') { console.log(`[steward] ${JSON.stringify(await withStateLock(async () => unmarkHandled(rest[0])))}`); return; }
   if (cmd === 'gmail-read') {
     const r = await gmailRead(rest[0]);
     console.log(`[steward] opened: ${r.url || '(url unknown)'}`);
@@ -810,11 +931,14 @@ async function main() {
     return;
   }
   if (cmd === 'discover') {
-    const now = new Date(); const cfg = loadConfig(); const state = loadState();
-    const d = await discoverRepositories({ cfg, state, now, log: (m) => console.log(`[steward] ${m}`) });
-    state.discovery = d.nextDiscovery;
-    // Keep discovery timestamp/history without touching other baselines.
-    saveState(state);
+    const d = await withStateLock(async () => {
+      const now = new Date(); const cfg = loadConfig(); const state = loadState();
+      const result = await discoverRepositories({ cfg, state, now, log: (m) => console.log(`[steward] ${m}`) });
+      state.discovery = result.nextDiscovery;
+      // Keep discovery timestamp/history without touching other baselines.
+      saveState(state);
+      return result;
+    });
     console.log(JSON.stringify(d.discovery.found, null, 2));
     for (const e of d.errors) console.error(`[steward] ${e}`);
     return;

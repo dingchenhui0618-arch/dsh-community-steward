@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates, selectThirdPartyOpportunities, actionKindOf, normalizeRepoIssue } from '../steward.mjs';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { classify, markHandled, freshState, loadConfig, loadWatchlist, actionUsage, threadIdOf, unmarkHandled, resolveDailyActionLimit, statusSummary, buildSearchRepoArgs, queryBucket, selectDiscoveryCandidates, selectThirdPartyOpportunities, actionKindOf, normalizeRepoIssue, withStateLock, isThirdPartyRelevant, resolveCommunityWeeklyLimit, resolveThirdPartyPerRepoWeeklyLimit, weekDatesShanghai } from '../steward.mjs';
 import { renderReport } from '../lib/report.mjs';
 import { gmailRowKey } from '../lib/util.mjs';
 import { replyCandidate, isRelevantRepo } from '../lib/util.mjs';
@@ -338,4 +341,65 @@ test('discovery quota guarantees DSH seats even when general DeepSeek repos have
   const filled = selectDiscoveryCandidates({ candidates: [...shortGeneral, ...dsh], maxDiscovered: 20, dshQuota: 10 });
   assert.equal(filled.filter((p) => p.bucket === 'dsh').length, 12);
   assert.equal(filled.filter((p) => p.bucket === 'general').length, 2);
+});
+
+test('third-party suppression and DeepSeek/DSH relevance keep queue narrow', () => {
+  assert.equal(isThirdPartyRelevant('deepseek-ai/DeepSeek-R1', 'generic bug'), true);
+  assert.equal(isThirdPartyRelevant('other/dsh-awesome', 'Docs typo'), true);
+  assert.equal(isThirdPartyRelevant('other/unsloth', 'DeepSeek finetune bug'), true);
+  assert.equal(isThirdPartyRelevant('other/unsloth', 'random UI bug'), false);
+  const nowAt = new Date('2026-12-24T09:00:00Z');
+  const issue = (number, title) => ({
+    number, title, html_url: `https://github.com/deepseek-ai/awesome-deepseek-agent/issues/${number}`,
+    comments: 0, updated_at: '2026-12-24T08:00:00Z', created_at: '2026-12-23T00:00:00Z', labels: [], assignees: [],
+  });
+  const q = { owner: 'octo-owner', maxThirdPartyOpportunities: 8, thirdPartyMaxUpdatedAgeDays: 14, thirdPartyMaxComments: 3, thirdPartyPerRepo: 2, thirdPartySuppressed: [{ key: 'deepseek-ai/awesome-deepseek-agent#516', reason: 'covered by #520' }] };
+  const watchlist = [{ repo: 'deepseek-ai/awesome-deepseek-agent', info: { stargazers_count: 500, archived: false }, recent: [issue(516, 'reasonix archived docs cleanup'), issue(517, 'DeepSeek docs typo')] }];
+  const picked = selectThirdPartyOpportunities({ cfg: q, watchlist, handledMap: {}, now: nowAt });
+  assert.equal(picked.some((o) => o.number === 516), false);
+  assert.equal(picked.some((o) => o.number === 517), true);
+  const cls = classify({ cfg: q, state: freshState(), now: nowAt, notifications: [], ownOpen: [], mentions: [], gmail: { ok: true, rows: [] }, watchlist });
+  assert.deepEqual(cls.data.thirdPartySuppressed.map((s) => s.key), ['gh:community:deepseek-ai/awesome-deepseek-agent#516']);
+  assert.ok(renderReport(cls.data).includes('已抑制（不进入队列'));
+});
+
+test('weekly community cap and per-repo weekly cap reject proactive overreach', async () => {
+  assert.equal(resolveCommunityWeeklyLimit(undefined), 3);
+  assert.equal(resolveCommunityWeeklyLimit(0), 0);
+  assert.equal(resolveThirdPartyPerRepoWeeklyLimit(undefined), 1);
+  assert.deepEqual(weekDatesShanghai('2026-12-24'), ['2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-25', '2026-12-26', '2026-12-27']);
+  const state = freshState();
+  state.actions = {
+    '2026-12-21': [{ key: 'gh:community:other/a#1', threadId: 'x', at: '2026-12-21T01:00:00Z' }],
+    '2026-12-22': [{ key: 'gh:community:other/b#2', threadId: 'x', at: '2026-12-22T01:00:00Z' }],
+    '2026-12-23': [{ key: 'gh:community:other/c#3', threadId: 'x', at: '2026-12-23T01:00:00Z' }],
+  };
+  await assert.rejects(markHandled('gh:community:other/d#4', 'fourth this week', { state, date: '2026-12-24' }), /本周第三方社区维护已达上限/);
+  const state2 = freshState();
+  state2.actions = { '2026-12-23': [{ key: 'gh:community:other/dsh-awesome#50', threadId: 'x', at: '2026-12-23T01:00:00Z' }] };
+  await assert.rejects(markHandled('gh:community:other/dsh-awesome#51', 'second in same repo this week', { state: state2, date: '2026-12-24' }), /同一第三方仓库本周已达维护上限/);
+  const usage = actionUsage(state2, { date: '2026-12-24', limit: 3, reserveThirdParty: 1, maxCommunityActionsPerWeek: 3, thirdPartyPerRepoPerWeek: 1 });
+  assert.equal(usage.communityWeekUsed, 1);
+  assert.equal(usage.communityWeekLimit, 3);
+  assert.equal(usage.communityRepoWeekUsed['other/dsh-awesome'], 1);
+});
+
+test('state lock serializes concurrent runs and is released after failure', async () => {
+  const lockFile = join(tmpdir(), `steward-lock-${process.pid}-${Date.now()}.lock`);
+  const order = [];
+  const p1 = withStateLock(async () => {
+    order.push('a-start');
+    assert.ok(existsSync(lockFile));
+    await new Promise((r) => setTimeout(r, 100));
+    order.push('a-end');
+  }, { lockFile });
+  const p2 = withStateLock(async () => {
+    order.push('b-start');
+    order.push('b-end');
+  }, { lockFile });
+  await Promise.all([p1, p2]);
+  assert.deepEqual(order, ['a-start', 'a-end', 'b-start', 'b-end']);
+  assert.equal(existsSync(lockFile), false);
+  await assert.rejects(withStateLock(async () => { throw new Error('boom'); }, { lockFile }), /boom/);
+  assert.equal(existsSync(lockFile), false);
 });

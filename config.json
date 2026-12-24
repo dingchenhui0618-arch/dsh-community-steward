@@ -4,6 +4,14 @@
   "maxOwnItems": 25,
   "maxExternalActionsPerDay": 3,
   "thirdPartyReservePerDay": 1,
+  "maxCommunityActionsPerWeek": 3,
+  "thirdPartyPerRepoPerWeek": 1,
+  "thirdPartySuppressed": [
+    {
+      "key": "deepseek-ai/awesome-deepseek-agent#516",
+      "reason": "与 #515 同题（Reasonix 归档）；开放 PR #520 已覆盖，不另开重复 PR 或重复评论"
+    }
+  ],
   "maxThirdPartyOpportunities": 8,
   "thirdPartyMaxUpdatedAgeDays": 14,
   "thirdPartyMaxComments": 3,
